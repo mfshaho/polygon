@@ -1,0 +1,576 @@
+# POLYGON rig collector. Reads hardware, driver, Windows and tuning details and writes one Markdown report to
+# Downloads\polygon-<PC>-<date>.md. Run only on a PC whose owner has agreed to it.
+#
+#   irm https://YOUR-DOMAIN/polygon.ps1 | iex              (PowerShell as administrator gives the full report)
+#   $env:POLYGON_NOSERIALS = '1'; irm ... | iex            (hides serial numbers, UUID, MAC and IP addresses)
+#
+# Changes no settings, installs nothing, uploads nothing. Does not read product keys, Wi-Fi passwords,
+# browser data or personal files. Windows PowerShell 5.1 or PowerShell 7. ASCII only.
+
+& {
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$hide = $env:POLYGON_NOSERIALS -eq '1'
+$out = New-Object System.Text.StringBuilder
+$failed = New-Object System.Collections.Generic.List[string]
+$isAdmin = $false
+try { $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { }
+
+# ------------------------------------------------------------------ helpers
+function Add-Line([string]$text = '') { [void]$out.AppendLine($text) }
+
+function Format-Cell($v) {
+    if ($null -eq $v) { return '-' }
+    if ($v -is [array]) { $v = ($v | ForEach-Object { "$_" }) -join ', ' }
+    if ($v -is [datetime]) { $v = $v.ToString('yyyy-MM-dd HH:mm') }
+    $s = ("$v" -replace '[\r\n]+', ' ' -replace '\|', '\|' -replace [string][char]0, '').Trim()
+    if ($s) { return $s } else { return '-' }
+}
+
+function Protect-Value($v) { if ($hide -and $v) { return '(hidden)' } else { return $v } }
+
+# A list of objects as a table.
+function Add-Table($rows) {
+    $rows = @($rows | Where-Object { $null -ne $_ })
+    if (-not $rows.Count) { Add-Line '_none found_'; Add-Line; return }
+    $cols = @($rows[0].PSObject.Properties | ForEach-Object { $_.Name })
+    Add-Line ('| ' + ($cols -join ' | ') + ' |')
+    Add-Line ('|' + ('---|' * $cols.Count))
+    foreach ($r in $rows) { Add-Line ('| ' + (($cols | ForEach-Object { Format-Cell $r.$_ }) -join ' | ') + ' |') }
+    Add-Line
+}
+
+# One object (or ordered hashtable) as Field / Value.
+function Add-Fields($obj) {
+    if ($null -eq $obj) { Add-Line '_none found_'; Add-Line; return }
+    if ($obj -isnot [Collections.IDictionary]) {
+        $h = [ordered]@{}; foreach ($p in $obj.PSObject.Properties) { $h[$p.Name] = $p.Value }; $obj = $h
+    }
+    Add-Line '| Field | Value |'
+    Add-Line '|---|---|'
+    foreach ($k in $obj.Keys) { Add-Line ('| {0} | {1} |' -f $k, (Format-Cell $obj[$k])) }
+    Add-Line
+}
+
+# Each part runs on its own: one that fails is noted and the rest go on.
+function Add-Section([string]$title, [scriptblock]$body) {
+    Write-Host "  - $title"
+    Add-Line "### $title"
+    Add-Line
+    try { & $body }
+    catch {
+        $why = $_.Exception.Message -replace '[\r\n]+', ' '
+        $note = if ($isAdmin) { '' } else { ' (may need administrator)' }
+        Add-Line "_not available${note}: ${why}_"; Add-Line
+        $failed.Add("${title}: $why")
+    }
+}
+function Add-Group([string]$title) { Add-Line "## $title"; Add-Line }
+
+function Get-Wmi([string]$class, [string]$ns = 'root\cimv2', [string]$filter) {
+    $p = @{ ClassName = $class; Namespace = $ns; OperationTimeoutSec = 90 }
+    if ($filter) { $p.Filter = $filter }
+    Get-CimInstance @p
+}
+
+function Get-Reg([string]$path, [string]$name, $default = 'not set') {
+    try { $v = (Get-ItemProperty -LiteralPath $path -Name $name -ErrorAction Stop).$name; if ($null -ne $v) { return $v } } catch { }
+    return $default
+}
+
+function Convert-Size($bytes) {
+    if ($null -eq $bytes) { return $null }
+    $b = [double]$bytes
+    if ($b -ge 1TB) { return '{0:N2} TB' -f ($b / 1TB) }
+    if ($b -ge 1GB) { return '{0:N1} GB' -f ($b / 1GB) }
+    return '{0:N0} MB' -f ($b / 1MB)
+}
+
+function Convert-Chars($a) { if ($a) { return (-join ($a | Where-Object { $_ } | ForEach-Object { [char]$_ })).Trim() } }
+
+function Invoke-Tool([string]$file, [string[]]$arguments) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        $text = & $file @arguments 2>&1 | ForEach-Object { "$_" }
+        if ($LASTEXITCODE -ne 0) { throw "$file ended with code ${LASTEXITCODE}: $($text -join ' ')" }
+        return $text
+    } finally { $ErrorActionPreference = $old }
+}
+
+function Add-Code($lines) {
+    Add-Line '```text'
+    foreach ($l in @($lines)) { if ("$l".Trim()) { Add-Line "$l" } }
+    Add-Line '```'
+    Add-Line
+}
+
+$native = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class PolygonNative {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetSystemCpuSetInformation(IntPtr info, uint length, out uint returned, IntPtr process, uint flags);
+
+    // { efficiency class, core index } for every logical processor.
+    public static List<int[]> CpuSets() {
+        List<int[]> list = new List<int[]>();
+        uint length = 0;
+        GetSystemCpuSetInformation(IntPtr.Zero, 0, out length, IntPtr.Zero, 0);
+        if (length == 0) return list;
+        IntPtr buffer = Marshal.AllocHGlobal((int)length);
+        try {
+            if (!GetSystemCpuSetInformation(buffer, length, out length, IntPtr.Zero, 0)) return list;
+            int at = 0;
+            while (at + 20 <= (int)length) {
+                int size = Marshal.ReadInt32(buffer, at);
+                if (size <= 0) break;
+                if (Marshal.ReadInt32(buffer, at + 4) == 0)
+                    list.Add(new int[] { Marshal.ReadByte(buffer, at + 18),
+                        Marshal.ReadInt16(buffer, at + 12) * 256 + Marshal.ReadByte(buffer, at + 15) });
+                at += size;
+            }
+        } finally { Marshal.FreeHGlobal(buffer); }
+        return list;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DEVMODE {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+        public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+        public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public short dmLogPixels;
+        public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+        public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool EnumDisplayDevices(string device, uint index, ref DISPLAY_DEVICE info, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool EnumDisplaySettings(string device, int index, ref DEVMODE mode);
+
+    // device | adapter | primary | width | height | current Hz | highest Hz at this resolution | bits
+    public static List<string[]> Displays() {
+        List<string[]> list = new List<string[]>();
+        for (uint i = 0; ; i++) {
+            DISPLAY_DEVICE d = new DISPLAY_DEVICE(); d.cb = Marshal.SizeOf(d);
+            if (!EnumDisplayDevices(null, i, ref d, 0)) break;
+            if ((d.StateFlags & 1) == 0) continue;
+            DEVMODE now = new DEVMODE(); now.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+            if (!EnumDisplaySettings(d.DeviceName, -1, ref now)) continue;
+            int top = now.dmDisplayFrequency;
+            DEVMODE m = new DEVMODE(); m.dmSize = now.dmSize;
+            for (int n = 0; EnumDisplaySettings(d.DeviceName, n, ref m); n++)
+                if (m.dmPelsWidth == now.dmPelsWidth && m.dmPelsHeight == now.dmPelsHeight && m.dmDisplayFrequency > top) top = m.dmDisplayFrequency;
+            list.Add(new string[] { d.DeviceName, d.DeviceString, ((d.StateFlags & 4) != 0).ToString(),
+                now.dmPelsWidth.ToString(), now.dmPelsHeight.ToString(), now.dmDisplayFrequency.ToString(), top.ToString(), now.dmBitsPerPel.ToString() });
+        }
+        return list;
+    }
+}
+'@
+$haveNative = $false
+try { if (-not ('PolygonNative' -as [type])) { Add-Type -TypeDefinition $native }; $haveNative = $true } catch { }
+
+$started = Get-Date
+$pc = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName }
+Write-Host ''
+Write-Host "POLYGON rig collector - $pc" -ForegroundColor Cyan
+if (-not $isAdmin) { Write-Host '  Not running as administrator: some details will be missing.' -ForegroundColor Yellow }
+
+Add-Line "# POLYGON rig report: $pc"
+Add-Line
+Add-Line ("Collected {0} | administrator: {1} | serials hidden: {2}" -f $started.ToString('yyyy-MM-dd HH:mm zzz'), $isAdmin, $hide)
+Add-Line
+
+# ------------------------------------------------------------------ system and board
+Add-Group 'System and motherboard'
+Add-Section 'Computer' {
+    $cs = Get-Wmi Win32_ComputerSystem
+    $prod = Get-Wmi Win32_ComputerSystemProduct
+    $case = Get-Wmi Win32_SystemEnclosure | Select-Object -First 1
+    $types = @{ 3 = 'Desktop'; 4 = 'Low-profile desktop'; 6 = 'Mini tower'; 7 = 'Tower'; 8 = 'Portable'; 9 = 'Laptop'; 10 = 'Notebook'; 13 = 'All-in-one'; 14 = 'Sub-notebook'; 30 = 'Tablet'; 31 = 'Convertible'; 32 = 'Detachable'; 35 = 'Mini PC' }
+    Add-Fields ([ordered]@{
+        Name = $pc; Manufacturer = $cs.Manufacturer; Model = $cs.Model; Family = $cs.SystemFamily
+        'System SKU' = $cs.SystemSKUNumber; 'Product version' = $prod.Version
+        'Serial number' = Protect-Value $prod.IdentifyingNumber; UUID = Protect-Value $prod.UUID
+        'Chassis type' = (@($case.ChassisTypes) | ForEach-Object { if ($types[[int]$_]) { $types[[int]$_] } else { "type $_" } })
+        'Chassis maker' = $case.Manufacturer; 'Chassis SKU' = $case.SKU; 'Chassis serial' = Protect-Value $case.SerialNumber
+        'Asset tag' = Protect-Value $case.SMBIOSAssetTag
+    })
+}
+Add-Section 'Motherboard' {
+    $b = Get-Wmi Win32_BaseBoard
+    Add-Fields ([ordered]@{
+        Manufacturer = $b.Manufacturer; Product = $b.Product; Model = $b.Model; Version = $b.Version
+        SKU = $b.SKU; 'Part number' = $b.PartNumber; 'Serial number' = Protect-Value $b.SerialNumber
+    })
+}
+Add-Section 'SMBIOS strings (registry)' {
+    $p = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
+    $h = [ordered]@{}
+    foreach ($x in $p.PSObject.Properties) { if ($x.Name -notlike 'PS*') { $h[$x.Name] = $x.Value } }
+    Add-Fields $h
+}
+Add-Section 'Chipset and system devices' {
+    Add-Table (Get-Wmi Win32_PnPEntity | Where-Object { $_.PNPClass -eq 'System' -and $_.DeviceID -like 'PCI\*' } |
+        Sort-Object Name | Select-Object Name, Manufacturer, @{n = 'Hardware ID'; e = { ($_.DeviceID -split '\\')[1] } })
+}
+Add-Section 'BIOS / UEFI and security' {
+    $b = Get-Wmi Win32_BIOS
+    $secure = try { Confirm-SecureBootUEFI } catch { 'unknown (needs administrator, or legacy BIOS)' }
+    $firmware = Get-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control' 'PEFirmwareType'
+    Add-Fields ([ordered]@{
+        Vendor = $b.Manufacturer; Version = $b.SMBIOSBIOSVersion; 'Release date' = $b.ReleaseDate
+        'SMBIOS version' = "$($b.SMBIOSMajorVersion).$($b.SMBIOSMinorVersion)"; 'Serial number' = Protect-Value $b.SerialNumber
+        'Firmware mode' = $(switch ($firmware) { 1 { 'Legacy BIOS' } 2 { 'UEFI' } default { $firmware } }); 'Secure Boot' = $secure
+    })
+}
+Add-Section 'TPM' {
+    $t = Get-Wmi Win32_Tpm 'root\cimv2\Security\MicrosoftTpm'
+    if (-not $t) { if ($isAdmin) { Add-Line '_no TPM reported_'; Add-Line; return } else { throw 'needs administrator' } }
+    Add-Fields ($t | Select-Object ManufacturerIdTxt, ManufacturerVersion, SpecVersion, IsEnabled_InitialValue, IsActivated_InitialValue)
+}
+Add-Section 'Expansion slots' {
+    Add-Table (Get-Wmi Win32_SystemSlot | Select-Object SlotDesignation, @{n = 'In use'; e = { $_.CurrentUsage -eq 4 } }, MaxDataWidth, Description)
+}
+Add-Section 'Ports on the board' {
+    Add-Table (Get-Wmi Win32_PortConnector | Select-Object ExternalReferenceDesignator, InternalReferenceDesignator)
+}
+
+# ------------------------------------------------------------------ CPU
+Add-Group 'Processor'
+Add-Section 'CPU' {
+    $reg = 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0'
+    $rev = Get-Reg $reg 'Update Revision' $null
+    $micro = if ($rev -and $rev.Length -ge 8) { '0x{0:X}' -f [BitConverter]::ToUInt32($rev, 4) } else { 'unknown' }
+    foreach ($c in Get-Wmi Win32_Processor) {
+        Add-Fields ([ordered]@{
+            Name = $c.Name; Manufacturer = $c.Manufacturer; Description = $c.Description; Socket = $c.SocketDesignation
+            Cores = $c.NumberOfCores; 'Enabled cores' = $c.NumberOfEnabledCore; Threads = $c.NumberOfLogicalProcessors
+            'Base clock MHz' = $c.MaxClockSpeed; 'Current clock MHz' = $c.CurrentClockSpeed; 'Bus clock MHz' = $c.ExtClock
+            'L2 cache KB' = $c.L2CacheSize; 'L3 cache KB' = $c.L3CacheSize; 'Processor ID' = Protect-Value $c.ProcessorId
+            'Part number' = $c.PartNumber; Stepping = $c.Stepping; Revision = $c.Revision; Microcode = $micro
+            'Virtualization in firmware' = $c.VirtualizationFirmwareEnabled; SLAT = $c.SecondLevelAddressTranslationExtensions
+            'Load %' = $c.LoadPercentage
+        })
+    }
+}
+Add-Section 'Core types' {
+    if (-not $haveNative) { throw 'native helper did not compile' }
+    $groups = [PolygonNative]::CpuSets() | Group-Object { $_[0] } | Sort-Object { [int]$_.Name } -Descending
+    Add-Table ($groups | ForEach-Object {
+        [pscustomobject]@{ 'Efficiency class (higher = faster)' = $_.Name; Cores = @($_.Group | ForEach-Object { $_[1] } | Sort-Object -Unique).Count; Threads = $_.Count }
+    })
+}
+Add-Section 'Cache' { Add-Table (Get-Wmi Win32_CacheMemory | Select-Object Purpose, InstalledSize, Associativity, NumberOfBlocks) }
+
+# ------------------------------------------------------------------ memory
+Add-Group 'Memory'
+Add-Section 'Capacity and slots' {
+    $arrays = @(Get-Wmi Win32_PhysicalMemoryArray | Where-Object { $_.Use -eq 3 })
+    $sticks = @(Get-Wmi Win32_PhysicalMemory)
+    $os = Get-Wmi Win32_OperatingSystem
+    $max = ($arrays | ForEach-Object { if ($_.MaxCapacityEx) { $_.MaxCapacityEx } else { $_.MaxCapacity } } | Measure-Object -Sum).Sum
+    Add-Fields ([ordered]@{
+        Installed = Convert-Size ($sticks | Measure-Object Capacity -Sum).Sum
+        'Usable by Windows' = Convert-Size ($os.TotalVisibleMemorySize * 1KB); 'Free now' = Convert-Size ($os.FreePhysicalMemory * 1KB)
+        'Slots used' = "$($sticks.Count) of $(($arrays | Measure-Object MemoryDevices -Sum).Sum)"
+        'Board maximum (as the BIOS reports it)' = Convert-Size ($max * 1KB)
+    })
+}
+Add-Section 'Sticks' {
+    $kind = @{ 20 = 'DDR'; 21 = 'DDR2'; 24 = 'DDR3'; 26 = 'DDR4'; 27 = 'LPDDR'; 28 = 'LPDDR2'; 29 = 'LPDDR3'; 30 = 'LPDDR4'; 34 = 'DDR5'; 35 = 'LPDDR5' }
+    $form = @{ 8 = 'DIMM'; 12 = 'SODIMM' }
+    $i = 0
+    foreach ($m in Get-Wmi Win32_PhysicalMemory) {
+        $i++
+        Add-Line "**Stick $i**"; Add-Line
+        Add-Fields ([ordered]@{
+            Slot = $m.DeviceLocator; Bank = $m.BankLabel; Manufacturer = $m.Manufacturer; 'Part number' = "$($m.PartNumber)".Trim()
+            'Serial number' = Protect-Value $m.SerialNumber; Capacity = Convert-Size $m.Capacity
+            Type = $(if ($kind[[int]$m.SMBIOSMemoryType]) { $kind[[int]$m.SMBIOSMemoryType] } else { "SMBIOS type $($m.SMBIOSMemoryType)" })
+            'Form factor' = $(if ($form[[int]$m.FormFactor]) { $form[[int]$m.FormFactor] } else { $m.FormFactor })
+            'Reported speed MT/s' = $m.Speed; 'Configured speed MT/s' = $m.ConfiguredClockSpeed
+            'Configured mV' = $m.ConfiguredVoltage; 'Min / max mV' = "$($m.MinVoltage) / $($m.MaxVoltage)"
+            Ranks = $m.Attributes; 'Data / total width' = "$($m.DataWidth) / $($m.TotalWidth)"
+        })
+    }
+    Add-Line '_Rated XMP/EXPO speed and timings are not exposed by Windows: check the part number, or CPU-Z / HWiNFO._'; Add-Line
+}
+Add-Section 'Page file and commit' {
+    $os = Get-Wmi Win32_OperatingSystem
+    Add-Fields ([ordered]@{
+        'Managed by Windows' = (Get-Wmi Win32_ComputerSystem).AutomaticManagedPagefile
+        'Commit limit' = Convert-Size ($os.TotalVirtualMemorySize * 1KB); 'Commit free' = Convert-Size ($os.FreeVirtualMemory * 1KB)
+    })
+    Add-Table (Get-Wmi Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage)
+}
+
+# ------------------------------------------------------------------ graphics
+Add-Group 'Graphics and displays'
+Add-Section 'Graphics adapters' {
+    $classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $keys = @(Get-ChildItem $classKey -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue })
+    $vendors = @{ '1043' = 'ASUS'; '1458' = 'Gigabyte'; '1462' = 'MSI'; '3842' = 'EVGA'; '19DA' = 'Zotac'; '1569' = 'Palit'; '10B0' = 'Gainward'; '196E' = 'PNY'; '7377' = 'Colorful'; '1DA2' = 'Sapphire'; '148C' = 'PowerColor'; '1682' = 'XFX'; '1849' = 'ASRock'; '10DE' = 'NVIDIA'; '1002' = 'AMD'; '8086' = 'Intel'; '1028' = 'Dell'; '103C' = 'HP'; '17AA' = 'Lenovo'; '1025' = 'Acer' }
+    foreach ($g in Get-Wmi Win32_VideoController) {
+        $k = $keys | Where-Object { $_.DriverDesc -eq $g.Name } | Select-Object -First 1
+        $vram = if ($k -and $k.'HardwareInformation.qwMemorySize') { Convert-Size $k.'HardwareInformation.qwMemorySize' } else { Convert-Size $g.AdapterRAM }
+        $board = if ($g.PNPDeviceID -match 'SUBSYS_[0-9A-F]{4}([0-9A-F]{4})') { $id = $Matches[1]; if ($vendors[$id]) { $vendors[$id] } else { "vendor $id" } }
+        Add-Fields ([ordered]@{
+            Name = $g.Name; 'GPU maker' = $g.AdapterCompatibility; 'Board partner' = $board; Chip = $g.VideoProcessor; VRAM = $vram
+            'Driver version' = $g.DriverVersion; 'Driver date' = $g.DriverDate; Status = $g.Status
+            'Current mode' = $g.VideoModeDescription; 'Hardware ID' = (($g.PNPDeviceID -split '\\')[1])
+        })
+    }
+}
+Add-Section 'NVIDIA details' {
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if (-not $smi) { Add-Line '_nvidia-smi not present_'; Add-Line; return }
+    $q = 'name,driver_version,vbios_version,pstate,temperature.gpu,fan.speed,utilization.gpu,memory.total,memory.used,power.draw,power.limit,power.max_limit,clocks.gr,clocks.max.gr,clocks.mem,clocks.max.mem,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max'
+    $names = $q -split ','
+    foreach ($row in Invoke-Tool $smi.Source @("--query-gpu=$q", '--format=csv,noheader')) {
+        $v = $row -split ',\s*'
+        $h = [ordered]@{}; for ($i = 0; $i -lt $names.Count; $i++) { $h[$names[$i]] = $v[$i] }
+        Add-Fields $h
+    }
+    Add-Line '**Memory / BAR1** (BAR1 close to VRAM size means Resizable BAR is on)'; Add-Line
+    Add-Code (Invoke-Tool $smi.Source @('-q', '-d', 'MEMORY'))
+}
+Add-Section 'Active displays' {
+    if (-not $haveNative) { throw 'native helper did not compile' }
+    Add-Table ([PolygonNative]::Displays() | ForEach-Object {
+        [pscustomobject]@{ Device = $_[0]; Adapter = $_[1]; Primary = $_[2]; Resolution = "$($_[3])x$($_[4])"; 'Current Hz' = $_[5]; 'Max Hz at this resolution' = $_[6]; Bits = $_[7] }
+    })
+}
+Add-Section 'Monitors' {
+    $size = @(Get-Wmi WmiMonitorBasicDisplayParams 'root\wmi')
+    Add-Table (Get-Wmi WmiMonitorID 'root\wmi' | ForEach-Object {
+        $id = $_.InstanceName
+        $s = $size | Where-Object { $_.InstanceName -eq $id } | Select-Object -First 1
+        $inch = if ($s -and $s.MaxHorizontalImageSize) { [math]::Round([math]::Sqrt([math]::Pow($s.MaxHorizontalImageSize, 2) + [math]::Pow($s.MaxVerticalImageSize, 2)) / 2.54, 1) }
+        [pscustomobject]@{ Maker = Convert-Chars $_.ManufacturerName; Name = Convert-Chars $_.UserFriendlyName; 'Product code' = Convert-Chars $_.ProductCodeID
+            Serial = Protect-Value (Convert-Chars $_.SerialNumberID); Year = $_.YearOfManufacture; Inches = $inch }
+    })
+}
+
+# ------------------------------------------------------------------ storage
+Add-Group 'Storage'
+Add-Section 'Physical disks' {
+    Add-Table (Get-PhysicalDisk | Sort-Object DeviceId | Select-Object DeviceId, FriendlyName, Manufacturer, Model,
+        @{n = 'Serial'; e = { Protect-Value $_.SerialNumber } }, FirmwareVersion, MediaType, BusType,
+        @{n = 'Size'; e = { Convert-Size $_.Size } }, HealthStatus)
+}
+Add-Section 'Disk health counters' {
+    if (-not $isAdmin) { throw 'needs administrator' }
+    Add-Table (Get-PhysicalDisk | ForEach-Object {
+        $d = $_; $r = $d | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+        [pscustomobject]@{ Disk = $d.FriendlyName; 'Temp C' = $r.Temperature; 'Wear %' = $r.Wear; 'Power-on hours' = $r.PowerOnHours; 'Read errors' = $r.ReadErrorsTotal; 'Write errors' = $r.WriteErrorsTotal }
+    })
+}
+Add-Section 'Partition style' {
+    Add-Table (Get-Disk | Sort-Object Number | Select-Object Number, FriendlyName, PartitionStyle, IsBoot, IsSystem, OperationalStatus)
+}
+Add-Section 'Volumes' {
+    Add-Table (Get-Wmi Win32_LogicalDisk | Where-Object { $_.DriveType -in 2, 3 } | ForEach-Object {
+        $letter = $_.DeviceID.TrimEnd(':')
+        $disk = try { (Get-Partition -DriveLetter $letter -ErrorAction Stop).DiskNumber } catch { $null }
+        [pscustomobject]@{ Drive = $_.DeviceID; Disk = $disk; FileSystem = $_.FileSystem; Size = Convert-Size $_.Size; Free = Convert-Size $_.FreeSpace
+            'Free %' = $(if ($_.Size) { [math]::Round(100 * $_.FreeSpace / $_.Size) }) }
+    })
+}
+Add-Section 'TRIM (DisableDeleteNotify = 0 means on)' { Add-Code (Invoke-Tool fsutil.exe @('behavior', 'query', 'DisableDeleteNotify')) }
+
+# ------------------------------------------------------------------ network
+Add-Group 'Network'
+Add-Section 'Physical adapters' {
+    Add-Table (Get-NetAdapter -Physical | Select-Object Name, InterfaceDescription, Status, LinkSpeed,
+        @{n = 'MAC'; e = { Protect-Value $_.MacAddress } }, DriverVersion, DriverDate)
+}
+Add-Section 'IP configuration' {
+    Add-Table (Get-Wmi Win32_NetworkAdapterConfiguration -filter 'IPEnabled=TRUE' | ForEach-Object {
+        [pscustomobject]@{ Adapter = $_.Description; DHCP = $_.DHCPEnabled; IP = Protect-Value ($_.IPAddress -join ', ')
+            Gateway = Protect-Value ($_.DefaultIPGateway -join ', '); DNS = Protect-Value ($_.DNSServerSearchOrder -join ', ') }
+    })
+}
+Add-Section 'Adapter advanced settings' {
+    Add-Table (Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | ForEach-Object {
+        Get-NetAdapterAdvancedProperty -Name $_.Name | Where-Object { $_.RegistryKeyword -ne 'NetworkAddress' } | Select-Object Name, DisplayName, DisplayValue
+    })
+}
+Add-Section 'TCP global settings' { Add-Code (Invoke-Tool netsh.exe @('int', 'tcp', 'show', 'global')) }
+
+# ------------------------------------------------------------------ devices
+Add-Group 'Devices, power and sensors'
+Add-Section 'Audio' { Add-Table (Get-Wmi Win32_SoundDevice | Select-Object Name, Manufacturer, Status) }
+Add-Section 'Keyboards, mice, controllers, USB and Bluetooth' {
+    Add-Table (Get-Wmi Win32_PnPEntity | Where-Object { $_.PNPClass -in 'Keyboard', 'Mouse', 'HIDClass', 'USB', 'Bluetooth', 'XnaComposite', 'XboxComposite', 'Camera', 'MEDIA' } |
+        Sort-Object PNPClass, Name | Select-Object PNPClass, Name, Manufacturer, @{n = 'Hardware ID'; e = { ($_.DeviceID -split '\\')[0..1] -join '\' } })
+}
+Add-Section 'Devices with problems' {
+    Add-Table (Get-Wmi Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 } |
+        Select-Object Name, PNPClass, @{n = 'Error code'; e = { $_.ConfigManagerErrorCode } }, @{n = 'Hardware ID'; e = { ($_.DeviceID -split '\\')[0..1] -join '\' } })
+}
+Add-Section 'Drivers (third party)' {
+    Add-Table (Get-Wmi Win32_PnPSignedDriver | Where-Object { $_.DeviceName -and $_.DriverProviderName -ne 'Microsoft' } |
+        Sort-Object DeviceClass, DeviceName | Select-Object DeviceClass, DeviceName, DriverProviderName, DriverVersion, DriverDate, IsSigned)
+}
+Add-Section 'Battery' {
+    Add-Table (Get-Wmi Win32_Battery | Select-Object Name, EstimatedChargeRemaining, BatteryStatus, DesignVoltage)
+    $design = @(Get-Wmi BatteryStaticData 'root\wmi' -ErrorAction SilentlyContinue)
+    if ($design.Count) {
+        $full = @(Get-Wmi BatteryFullChargedCapacity 'root\wmi')
+        Add-Fields ([ordered]@{ 'Design mWh' = $design[0].DesignedCapacity; 'Full charge mWh' = $full[0].FullChargedCapacity })
+    }
+}
+Add-Section 'ACPI temperatures (board dependent, often inaccurate)' {
+    Add-Table (Get-Wmi MSAcpi_ThermalZoneTemperature 'root\wmi' | ForEach-Object {
+        [pscustomobject]@{ Zone = $_.InstanceName; C = [math]::Round($_.CurrentTemperature / 10 - 273.15, 1) }
+    })
+}
+Add-Section 'Fans' { Add-Table (Get-Wmi Win32_Fan | Select-Object Name, Status, DesiredSpeed) }
+Add-Section 'Printers' { Add-Table (Get-Wmi Win32_Printer | Select-Object Name, DriverName, Default) }
+
+# ------------------------------------------------------------------ Windows
+Add-Group 'Windows'
+Add-Section 'Operating system' {
+    $os = Get-Wmi Win32_OperatingSystem
+    $cv = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $dx = Get-Reg 'HKLM:\SOFTWARE\Microsoft\DirectX' 'Version'
+    Add-Fields ([ordered]@{
+        Edition = $os.Caption; Release = Get-Reg $cv 'DisplayVersion'; Build = "$($os.BuildNumber).$(Get-Reg $cv 'UBR')"
+        Architecture = $os.OSArchitecture; Installed = $os.InstallDate; 'Last boot' = $os.LastBootUpTime
+        'Uptime hours' = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
+        Language = (Get-Culture).Name; 'Time zone' = [TimeZoneInfo]::Local.Id; PowerShell = "$($PSVersionTable.PSVersion)"; 'DirectX registry version' = $dx
+    })
+}
+Add-Section 'Activation' {
+    $states = @('Unlicensed', 'Licensed', 'Grace (OOB)', 'Grace (tolerance)', 'Grace (non-genuine)', 'Notification', 'Extended grace')
+    Add-Table (Get-Wmi SoftwareLicensingProduct -filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" |
+        Select-Object Name, @{n = 'Status'; e = { $states[$_.LicenseStatus] } })
+}
+Add-Section 'Recent updates' { Add-Table (Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 15 HotFixID, Description, InstalledOn) }
+
+Add-Group 'Tuning state'
+Add-Section 'Gaming and performance switches (raw registry values)' {
+    $gfx = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+    $mm = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+    $mouse = 'HKCU:\Control Panel\Mouse'
+    $items = @(
+        @('GPU scheduling (2 = on)', $gfx, 'HwSchMode'),
+        @('Game Mode (0 = off)', 'HKCU:\Software\Microsoft\GameBar', 'AutoGameModeEnabled'),
+        @('Game DVR capture (0 = off)', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR', 'AppCaptureEnabled'),
+        @('Game DVR (0 = off)', 'HKCU:\System\GameConfigStore', 'GameDVR_Enabled'),
+        @('Windowed/VRR global settings', 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences', 'DirectXUserGlobalSettings'),
+        @('MPO override (5 = disabled)', 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm', 'OverlayTestMode'),
+        @('Fast startup (1 = on)', 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power', 'HiberbootEnabled'),
+        @('Power throttling off (1 = off)', 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling', 'PowerThrottlingOff'),
+        @('Win32PrioritySeparation', 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl', 'Win32PrioritySeparation'),
+        @('SystemResponsiveness', $mm, 'SystemResponsiveness'),
+        @('NetworkThrottlingIndex', $mm, 'NetworkThrottlingIndex'),
+        @('Mouse acceleration (MouseSpeed 0 = off)', $mouse, 'MouseSpeed'),
+        @('Mouse sensitivity', $mouse, 'MouseSensitivity'),
+        @('Visual effects (2 = best performance)', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects', 'VisualFXSetting'),
+        @('Transparency (1 = on)', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize', 'EnableTransparency'),
+        @('Memory integrity (1 = on)', 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity', 'Enabled')
+    )
+    Add-Table ($items | ForEach-Object { [pscustomobject]@{ Setting = $_[0]; Value = Get-Reg $_[1] $_[2] } })
+}
+Add-Section 'VBS and hypervisor' {
+    $dg = Get-Wmi Win32_DeviceGuard 'root\Microsoft\Windows\DeviceGuard'
+    Add-Fields ([ordered]@{
+        'VBS status (2 = running)' = $dg.VirtualizationBasedSecurityStatus; 'Security services running (2 = memory integrity)' = $dg.SecurityServicesRunning
+        'Hypervisor present' = (Get-Wmi Win32_ComputerSystem).HypervisorPresent
+    })
+}
+Add-Section 'Power plans (* = active)' { Add-Code (Invoke-Tool powercfg.exe @('/list')) }
+Add-Section 'Active plan: processor settings' { Add-Code (Invoke-Tool powercfg.exe @('/query', 'SCHEME_CURRENT', 'SUB_PROCESSOR')) }
+Add-Section 'Sleep states' { Add-Code (Invoke-Tool powercfg.exe @('/a')) }
+Add-Section 'Boot configuration' {
+    if (-not $isAdmin) { throw 'needs administrator' }
+    Add-Code (Invoke-Tool bcdedit.exe @('/enum', '{current}'))
+}
+Add-Section 'Antivirus' { Add-Table (Get-Wmi AntiVirusProduct 'root\SecurityCenter2' | Select-Object displayName, productState) }
+Add-Section 'Defender' {
+    Add-Fields (Get-MpComputerStatus | Select-Object AMServiceEnabled, RealTimeProtectionEnabled, IsTamperProtected, AntivirusSignatureLastUpdated)
+}
+
+# ------------------------------------------------------------------ software
+Add-Group 'Software and load'
+# Names and locations only: command-line arguments can hold tokens, so they are left out.
+Add-Section 'Startup entries' {
+    Add-Table (Get-Wmi Win32_StartupCommand | ForEach-Object {
+        $exe = if ($_.Command -match '^\s*"([^"]+)"') { $Matches[1] } elseif ($_.Command -match '^(.*?\.(exe|lnk|bat|cmd|vbs))') { $Matches[1] } else { '(not shown)' }
+        [pscustomobject]@{ Name = $_.Name; Program = $exe; Location = ($_.Location -replace 'S-1-5-[\d-]+', '<user>') }
+    })
+}
+Add-Section 'Scheduled tasks (enabled, not under \Microsoft)' {
+    Add-Table (Get-ScheduledTask | Where-Object { $_.State -ne 'Disabled' -and $_.TaskPath -notlike '\Microsoft\*' } |
+        Select-Object @{n = 'Name'; e = { $_.TaskName -replace 'S-1-5-[\d-]+', '<user>' } }, TaskPath, State, Author)
+}
+Add-Section 'Third-party services (running or automatic)' {
+    Add-Table (Get-Wmi Win32_Service | Where-Object { ($_.State -eq 'Running' -or $_.StartMode -eq 'Auto') -and $_.PathName -and $_.PathName -notmatch '\\Windows\\' } |
+        Sort-Object DisplayName | Select-Object Name, DisplayName, State, StartMode)
+}
+Add-Section 'Top processes by memory' {
+    Add-Table (Get-Process | Group-Object Name | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Name; Count = $_.Count; Bytes = ($_.Group | Measure-Object WorkingSet64 -Sum).Sum; Cpu = ($_.Group | Measure-Object CPU -Sum).Sum }
+    } | Sort-Object Bytes -Descending | Select-Object -First 25 Name, Count, @{n = 'RAM'; e = { Convert-Size $_.Bytes } }, @{n = 'CPU seconds'; e = { [math]::Round($_.Cpu) } })
+}
+Add-Section 'Installed programs' {
+    $paths = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    Add-Table (Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.SystemComponent -ne 1 } |
+        Sort-Object DisplayName -Unique | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate)
+}
+
+# ------------------------------------------------------------------ stability
+Add-Group 'Stability (last 30 days)'
+Add-Section 'Hardware errors, blue screens, hard power-offs, disk and display driver faults' {
+    $since = (Get-Date).AddDays(-30)
+    $filters = @(
+        @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $since },
+        @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $since },
+        @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001; StartTime = $since },
+        @{ LogName = 'System'; ProviderName = 'Display'; Id = 4101; StartTime = $since },
+        @{ LogName = 'System'; ProviderName = 'disk'; Level = 1, 2, 3; StartTime = $since }
+    )
+    $events = foreach ($f in $filters) { Get-WinEvent -FilterHashtable $f -MaxEvents 15 -ErrorAction SilentlyContinue }
+    Add-Table ($events | Sort-Object TimeCreated -Descending | ForEach-Object {
+        $msg = "$($_.Message)" -replace '\s+', ' '
+        [pscustomobject]@{ Time = $_.TimeCreated; Source = $_.ProviderName; Id = $_.Id; Message = $msg.Substring(0, [math]::Min(180, $msg.Length)) }
+    })
+}
+
+# ------------------------------------------------------------------ write the file
+Add-Group 'Collection notes'
+if ($failed.Count) { foreach ($f in $failed) { Add-Line "- $f" } } else { Add-Line 'Every section completed.' }
+
+$downloads = Get-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' '{374DE290-123F-4565-9164-39C4925E467B}' $null
+if ($downloads) { $downloads = [Environment]::ExpandEnvironmentVariables($downloads) }
+else { $downloads = Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) 'Downloads' }
+try {
+    if (-not (Test-Path -LiteralPath $downloads)) { New-Item -ItemType Directory -Force $downloads | Out-Null }
+    $safe = $pc -replace '[^\w-]', '_'
+    $file = Join-Path $downloads ('polygon-{0}-{1}.md' -f $safe, $started.ToString('yyyy-MM-dd'))
+    # A second run the same day keeps the first report.
+    if (Test-Path -LiteralPath $file) { $file = Join-Path $downloads ('polygon-{0}-{1}.md' -f $safe, $started.ToString('yyyy-MM-dd-HHmmss')) }
+    [IO.File]::WriteAllText($file, $out.ToString(), (New-Object Text.UTF8Encoding($true)))
+    Write-Host ''
+    Write-Host ("Done in {0:N0} s: {1}" -f ((Get-Date) - $started).TotalSeconds, $file) -ForegroundColor Green
+    if ($failed.Count) { Write-Host "  $($failed.Count) section(s) unavailable; see Collection notes at the end of the report." -ForegroundColor Yellow }
+} catch {
+    Write-Host "Could not write the report: $($_.Exception.Message)" -ForegroundColor Red
+}
+}
