@@ -1,0 +1,27 @@
+[package]
+name = "polygon"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+authors = ["mfshaho"]
+repository = "https://github.com/mfshaho/polygon"
+
+[dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Media_Audio","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Shell_PropertiesSystem","Win32_Devices_FunctionDiscovery","Win32_Devices_DeviceAndDriverInstallation","Win32_Devices_Properties"] }
+vigem-client = { version = "=0.1.4", features = ["unstable_ds4"] }
+cpui = "=0.4.3"
+polygon-probe = {path=".."}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+
+cpui-desktop = "=0.4.3"
+windows-sys = {version="=0.61.2",features=["Win32_UI_Input_XboxController","Win32_System_Com","Win32_System_Registry","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
+
+
+
+[[example]]
+name = "lifetime"
+path = "src/lifetime.rs"
+
+

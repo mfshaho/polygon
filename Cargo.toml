@@ -1,0 +1,20 @@
+[package]
+default-run = "polygon-probe"
+name = "polygon-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+authors = ["mfshaho"]
+repository = "https://github.com/mfshaho/polygon"
+
+[dependencies]
+windows-sys = { version = "=0.61.2", features = [
+  "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Security_Cryptography", "Win32_System_SystemInformation",
+  "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_HumanInterfaceDevice",
+  "Win32_Devices_Usb", "Win32_Foundation", "Win32_Storage_FileSystem",
+  "Win32_System_Services", "Win32_System_IO", "Win32_System_Threading", "Win32_Security", "Win32_System_Performance"
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+

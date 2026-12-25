@@ -1,0 +1,15 @@
+/target/
+/ui-probe/target/
+/local-preview/
+/desktop/target/
+/dev/
+/release/
+*.pdb
+*.user
+*.bak
+*.tmp
+.env
+.env.*
+.vs/
+Thumbs.db
+Desktop.ini

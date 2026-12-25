@@ -1,0 +1,12 @@
+[package]
+name = "polygon-ui-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+authors = ["mfshaho"]
+repository = "https://github.com/mfshaho/polygon"
+
+[dependencies]
+cpui = "=0.4.3"
+cpui-desktop = "0.4"
