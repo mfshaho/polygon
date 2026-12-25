@@ -10,25 +10,25 @@
 </p>
 
 <p align="center">
-  <strong>Windows 10 &amp; 11 · x64</strong> &nbsp;·&nbsp; Wired USB &nbsp;·&nbsp; v0.1.0 preview &nbsp;·&nbsp; <a href="LICENSE">GPL-3.0-only</a>
+  <strong>Windows 10 & 11 · x64</strong>  ·  Wired USB  ·  v0.1.0 preview  ·  <a href="LICENSE">GPL-3.0-only</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/mfshaho/polygon/releases"><strong>Download for Windows ↗</strong></a> &nbsp;·&nbsp;
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#controller-support">Controller support</a> &nbsp;·&nbsp;
+  <a href="https://github.com/mfshaho/polygon/releases"><strong>Download for Windows ↗</strong></a>  · 
+  <a href="#quick-start">Quick start</a>  · 
+  <a href="#controller-support">Controller support</a>  · 
   <a href="#build-from-source">Build from source</a>
 </p>
 
 [![Polygon dashboard showing a wired DualSense, both stick positions and a measured report rate of 1000.4 Hz](docs/screenshots/dashboard.png)](docs/screenshots/dashboard.png)
 
 <p align="center">
-  <a href="#profiles">Profiles</a> &nbsp;·&nbsp;
-  <a href="#stick-tuning">Stick tuning</a> &nbsp;·&nbsp;
-  <a href="#game-output">Game output</a> &nbsp;·&nbsp;
-  <a href="#usb-polling">USB polling</a> &nbsp;·&nbsp;
-  <a href="#setup">Setup</a> &nbsp;·&nbsp;
-  <a href="#settings">Settings</a> &nbsp;·&nbsp;
+  <a href="#profiles">Profiles</a>  · 
+  <a href="#stick-tuning">Stick tuning</a>  · 
+  <a href="#game-output">Game output</a>  · 
+  <a href="#usb-polling">USB polling</a>  · 
+  <a href="#setup">Setup</a>  · 
+  <a href="#settings">Settings</a>  · 
   <a href="#updates">Updates</a>
 </p>
 
@@ -36,7 +36,7 @@ The **Dashboard** compares raw input in blue with the tuned preview in green. Th
 
 ## Quick start
 
-1. **Open Polygon.** Extract `Polygon-Windows-x64-preview.zip` from [Releases](https://github.com/mfshaho/polygon/releases) and run `polygon.exe` as a standard user. The preview is unsigned. You can also [build it locally](#build-from-source).
+1. **Open Polygon.** Download and run `polygon.exe` from [Releases](https://github.com/mfshaho/polygon/releases) and as a standard user. The preview is unsigned. You can also [build it locally](#build-from-source).
 2. **Connect over USB.** If several controllers are connected, select the one you want to measure. In **Profiles**, click its picture and choose **New profile**.
 3. **Try a curve.** Open **Tune sticks**, move a stick slowly and watch the two dots. Turn off **Start game output when selected** if you only want to preview changes.
 4. **Play with your tuning.** Check **Setup** for the driver your game output needs. Enable output, choose **Save and apply** and wait for the checks to finish before opening the game.
@@ -46,11 +46,11 @@ The **Dashboard** compares raw input in blue with the tuned preview in green. Th
 
 ## Controller support
 
-| Wired input | What the game can see | Current coverage |
-| --- | --- | --- |
-| **DualSense** | DualSense, Xbox 360 or DualShock 4 | Native game input tested. Optional rumble, adaptive triggers and HidHide. Audio haptics are experimental. |
-| **DualShock 4** | Xbox 360 or DualShock 4 | Xbox stick centering verified on revision 09CC. Revision 05C4 still needs hardware testing. |
-| **DualSense Edge** | Xbox 360 or DualShock 4 | Experimental mapping tested with offline reports. Physical validation is pending. |
+| Wired input        | What the game can see              | Current coverage                                                                                          |
+| ------------------ | ---------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| **DualSense**      | DualSense, Xbox 360 or DualShock 4 | Native game input tested. Optional rumble, adaptive triggers and HidHide. Audio haptics are experimental. |
+| **DualShock 4**    | Xbox 360 or DualShock 4            | Xbox stick centering verified on revision 09CC. Revision 05C4 still needs hardware testing.               |
+| **DualSense Edge** | Xbox 360 or DualShock 4            | Experimental mapping tested with offline reports. Physical validation is pending.                         |
 
 The desktop preview requires USB. Xbox 360 and DualShock 4 output carry both tuned sticks, triggers and standard buttons. They do not relay motion, touch coordinates or game feedback.
 
@@ -68,12 +68,12 @@ Start with **Linear** for an even response. Try **Precise** for smaller movement
 
 ![Stick tuning with a five-point custom curve, deadzone sliders, input monitor and calibration controls](docs/screenshots/stick-tuning.png)
 
-| If you notice… | Try this |
-| --- | --- |
-| The stick moves while untouched | Release both sticks and choose **Measure center** for two seconds. Review the result before applying it. |
-| Small movements still cause drift | Increase **Inner** gradually until the tuned dot stays centered at rest. |
-| Full travel varies around the rim | Choose **Measure ring** and rotate both sticks around their outer edges for five seconds. |
-| The game ignores small movements | Check the game’s own deadzone first. A small **Anti-deadzone** can help if the game has a fixed threshold. |
+| If you notice…                    | Try this                                                                                                   |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| The stick moves while untouched   | Release both sticks and choose **Measure center** for two seconds. Review the result before applying it.   |
+| Small movements still cause drift | Increase **Inner** gradually until the tuned dot stays centered at rest.                                   |
+| Full travel varies around the rim | Choose **Measure ring** and rotate both sticks around their outer edges for five seconds.                  |
+| The game ignores small movements  | Check the game’s own deadzone first. A small **Anti-deadzone** can help if the game has a fixed threshold. |
 
 ## Game output
 
@@ -98,11 +98,11 @@ In this capture the controller advertised **4 ms**, the open pipe showed **1 ms*
 
 Previewing stick curves requires no virtual controller driver. **Setup** refreshes when opened. For supported components, **Install** opens a verified vendor wizard and **Uninstall** asks for confirmation. Drivers are shared across Windows applications.
 
-| Component | When you need it |
-| --- | --- |
-| USB/IP for Windows | Native virtual DualSense |
-| ViGEmBus | Xbox 360 or DualShock 4 output. The upstream project is retired. |
-| HidHide | Optional duplicate-input prevention for a physical DualSense |
+| Component              | When you need it                                                                  |
+| ---------------------- | --------------------------------------------------------------------------------- |
+| USB/IP for Windows     | Native virtual DualSense                                                          |
+| ViGEmBus               | Xbox 360 or DualShock 4 output. The upstream project is retired.                  |
+| HidHide                | Optional duplicate-input prevention for a physical DualSense                      |
 | HIDUSBF and USB helper | Separate experimental rate-control setup. Neither is required to measure reports. |
 
 ![Setup showing component status, uninstall actions and manual USB setup details](docs/screenshots/setup.png)
@@ -140,12 +140,12 @@ cargo build --manifest-path desktop/Cargo.toml --release --locked
 <details>
 <summary><strong>Project layout and tests</strong></summary>
 
-| Directory | Contents |
-| --- | --- |
-| `src/` | Shared Rust library, stick processing, USB measurements and CLI |
-| `desktop/` | Native CPUI app, profiles, tray and output sessions |
-| `ui-probe/` | Standalone UI experiment |
-| `installer/` | Windows packaging and installation scripts |
+| Directory    | Contents                                                        |
+| ------------ | --------------------------------------------------------------- |
+| `src/`       | Shared Rust library, stick processing, USB measurements and CLI |
+| `desktop/`   | Native CPUI app, profiles, tray and output sessions             |
+| `ui-probe/`  | Standalone UI experiment                                        |
+| `installer/` | Windows packaging and installation scripts                      |
 
 Run the default tests without a physical controller.
 
