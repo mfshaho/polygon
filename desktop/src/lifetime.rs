@@ -1,5 +1,7 @@
 //! Explicit native lifecycle check. No library writes, registry changes or HID reads.
 include!("application.rs");
+// Link the shared adapter without requesting elevation in the isolated test.
+const _: fn() -> std::io::Result<bool> = native::administrator_start;
 use cpui_desktop::{Acquired, SingleInstance};
 use std::sync::{Arc, atomic::AtomicUsize};
 use windows_sys::{
@@ -127,6 +129,7 @@ impl App for Check {
     }
 }
 fn main() {
+    let _engine_entry: fn() -> std::io::Result<()> = engine::serve;
     let mut inner = Polygon::new(None);
     inner.offer_preset();
     inner.resume_saved();
@@ -139,7 +142,22 @@ fn main() {
         panic!()
     };
     inner.shell.instance = Some(instance);
+    // Keep the tray fixture independent of USB inventory and output workers.
+    inner.offline = true;
     inner.lib.check = false;
+    let source = Choice {
+        target: polygon_probe::usb::Target {
+            vid: 0x054c,
+            pid: 0x0ce6,
+            mi: 3,
+        },
+        model: Model::DualSense,
+        instance: "fixture".into(),
+        location: Some("USBROOT(0)#USB(3)".into()),
+    };
+    inner.choices.push(source.clone());
+    assert!(!inner.switch_saved("1"));
+    inner.choose(source);
     inner.lib.close_tray = true;
     inner.lib.minimize_tray = true;
     let mut p = inner.profile().clone();

@@ -228,19 +228,6 @@ pub(crate) fn reports(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn read_virtual(h: &OwnedHandle) -> io::Result<[u8; 64]> {
-    // SAFETY: unnamed manual-reset event transferred to a unique owner.
-    let event = unsafe {
-        let raw = CreateEventW(null(), 1, 0, null());
-        if raw.is_null() {
-            return Err(Error::last_os_error());
-        }
-        OwnedHandle::from_raw_handle(raw)
-    };
-    read(h, &event, false)?.ok_or(Error::other("Virtual read cancelled"))
-}
-
 pub(crate) struct FeedbackWriter {
     file: OwnedHandle,
     event: OwnedHandle,

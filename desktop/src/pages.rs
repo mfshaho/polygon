@@ -37,18 +37,7 @@ fn frequency(ui: &mut Ui<'_>, r: Option<&Report>) {
     });
 }
 impl Polygon {
-    pub fn dashboard(&mut self, ui: &mut Ui<'_>) {
-        if !self.choices.is_empty() {
-            panel(ui, |ui| {
-                title(ui, "Choose a USB controller");
-                self.picker(ui);
-                small(
-                    ui,
-                    "Only the selected controller will be measured. Use USB polling to switch ports.",
-                );
-            });
-            return;
-        }
+    pub fn controller_page(&mut self, ui: &mut Ui<'_>) {
         let ready = self.report.is_some();
         ui.row()
             .bg(SURFACE)
@@ -63,7 +52,9 @@ impl Polygon {
                 ui.column().w(300).gap(12).children(|ui| {
                     ui.row().gap(7).items_center().children(|ui| {
                         dot(ui, if ready { GREEN } else { DIM });
-                        ui.text(if ready {
+                        ui.text(if self.route.is_some() {
+                            "GAME OUTPUT"
+                        } else if ready {
                             "USB CONNECTED"
                         } else if self.busy() {
                             "CHECKING USB"
@@ -75,14 +66,14 @@ impl Polygon {
                         .font_semibold();
                     });
                     ui.text(
-                        self.report
+                        self.selected
                             .as_ref()
-                            .map_or("USB controller", |r| r.choice.model.name()),
+                            .map_or("USB controller", |c| c.model.name()),
                     )
                     .font_bold()
                     .text_size(30);
                     ui.text(self.report.as_ref().map_or_else(
-                        || "Choose a device in USB polling".into(),
+                        || "Waiting for a USB reading".into(),
                         |r| {
                             format!(
                                 "Sony   /   054C:{:04X}   /   MI_{:02X}",
@@ -102,14 +93,17 @@ impl Polygon {
                         {
                             self.page = 1
                         }
-                        if ui.button("USB details").outline().clicked() {
+                        if ui.button("Game output").outline().clicked() {
+                            self.page = 5;
+                        }
+                        if ui.button("USB").outline().clicked() {
                             self.page = 2
                         }
                     });
                 });
-                if let Some(report) = &self.report
+                if let Some(selected) = &self.selected
                     && let Some((model, image, _)) =
-                        self.art.iter().find(|(m, _, _)| *m == report.choice.model)
+                        self.art.iter().find(|(m, _, _)| *m == selected.model)
                 {
                     let (pressed, response) = ui
                         .column()
@@ -232,78 +226,8 @@ impl Polygon {
             ui.text(&r.warning).text_color(AMBER);
         }
     }
-    fn picker(&mut self, ui: &mut Ui<'_>) {
-        let mut pick = None;
-        for (i, c) in self.choices.iter().enumerate() {
-            let ambiguous = self
-                .choices
-                .iter()
-                .filter(|other| other.location == c.location && other.target == c.target)
-                .count()
-                > 1;
-            ui.row().items_center().gap(14).w_fill().children(|ui| {
-                if let Some((_, art, _)) = self.art.iter().find(|(m, _, _)| *m == c.model) {
-                    let (_, response) = ui.column().items_center().children_with_response(|ui| {
-                        ui.image(art).size(144, 81);
-                        if ui
-                            .button(c.model.name())
-                            .icon(IconName::Usb)
-                            .w(196)
-                            .disabled(self.busy() || ambiguous)
-                            .clicked()
-                        {
-                            pick = Some(i)
-                        }
-                    });
-                    if response.clicked() && !self.busy() && !ambiguous {
-                        pick = Some(i);
-                    }
-                }
-                ui.column().w_fill().gap(2).children(|ui| {
-                    let port = c
-                        .location
-                        .as_deref()
-                        .and_then(|s| s.rsplit_once("#USB("))
-                        .and_then(|(_, s)| s.strip_suffix(')'))
-                        .unwrap_or("?");
-                    ui.text(format!(
-                        "Hub port {port}   /   054C:{:04X}   /   MI_{:02X}",
-                        c.target.pid, c.target.mi
-                    ))
-                    .font_semibold();
-                    small(
-                        ui,
-                        if ambiguous {
-                            "Cannot distinguish these devices"
-                        } else {
-                            c.location.as_deref().unwrap_or("Location unavailable")
-                        },
-                    );
-                });
-            });
-        }
-        if let Some(i) = pick {
-            self.choose(self.choices[i].clone())
-        }
-    }
     pub fn usb(&mut self, ui: &mut Ui<'_>) {
         panel(ui, |ui| {
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .children(|ui| {
-                    title(ui, "Controller and USB port");
-                    if ui
-                        .button("Scan USB")
-                        .icon(IconName::Refresh)
-                        .disabled(self.busy())
-                        .clicked()
-                    {
-                        self.request(Work::Scan)
-                    }
-                });
-            self.picker(ui);
             if let Some(r) = self.report.as_ref() {
                 let c = &r.choice;
                 small(ui, c.title());
@@ -320,8 +244,11 @@ impl Polygon {
                         && r.pipe
                             .is_some_and(|e| e.port == 3 && e.is_dualsense_layout(c.target))
                     {
-                        let disabled =
-                            self.busy() || !native::usb_installed() || self.setup.installing();
+                        let disabled = self.busy()
+                            || self.startup_restore.measuring()
+                            || !self.sessions.is_empty()
+                            || !native::usb_installed()
+                            || self.setup.installing();
                         let mut action = None;
                         ui.row().items_center().gap(8).children(|ui| {
                             ui.text("Apply via HIDUSBF");
@@ -524,12 +451,20 @@ impl Polygon {
         }
     }
     pub(crate) fn add(&mut self, mut p: Profile) {
-        if self.lib.profiles.len() >= 64 {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|c| c.model != p.controller_type)
+        {
+            self.notice = "Select the matching controller before importing this profile.".into();
+            return;
+        }
+        if self.lib.full() {
             self.notice = "Library limit reached".into();
             return;
         }
 
-        p.profile_name = self.lib.unique(&p.profile_name);
+        p.profile_name = self.lib.unique(p.controller_type, &p.profile_name);
         self.lib.last = self.lib.profiles.len();
         self.lib.profiles.push(p);
         self.changed_profile();
@@ -549,7 +484,7 @@ impl Polygon {
     }
     pub(super) fn create_for_model(&mut self) {
         if self.new_model == Model::DualSense {
-            self.quick_profile(routing::Mode::DualSense);
+            self.quick_profile(routing::Mode::Xbox);
         } else {
             self.add(Profile {
                 controller_type: self.new_model,
@@ -565,9 +500,10 @@ impl Polygon {
     }
     pub(super) fn delete_profile(&mut self) -> std::io::Result<()> {
         let i = self.lib.last;
-        if i == 0 || self.auto.pending || self.route.is_some() {
+        let model = self.profile().controller_type;
+        if self.saved.protected(i) || self.auto.pending || self.output_count() > 0 {
             return Err(std::io::Error::other(
-                "Stop output first. Default cannot be deleted.",
+                "Stop all outputs first. Default cannot be deleted.",
             ));
         }
         // Drafts are always appended. Persist only the deletion so unrelated
@@ -575,21 +511,34 @@ impl Polygon {
         if i < self.saved.profiles.len() {
             let mut saved = self.saved.clone();
             let removed = saved.profiles.remove(i);
-            saved.preset_removed |= removed
+            if removed
                 .profile_name
-                .eq_ignore_ascii_case("Dualsense NoDeadzone 1000");
-            saved.last = 0;
+                .trim()
+                .eq_ignore_ascii_case(storage::WZ)
+                && !saved.wz_removed_for(model)
+            {
+                saved.removed_wz_models.push(model);
+            }
+            saved.forget_bindings(&removed);
+            saved.last = saved.default_index(model).unwrap_or(0);
             saved.save(
                 self.dir
                     .as_deref()
                     .ok_or(std::io::Error::other("Local folder unavailable"))?,
             )?;
-            self.lib.preset_removed = saved.preset_removed;
+            self.lib.forget_bindings(&removed);
+            self.lib
+                .removed_wz_models
+                .clone_from(&saved.removed_wz_models);
             self.saved = saved;
         }
         self.lib.profiles.remove(i);
-        self.lib.last = 0;
-        self.changed_profile();
+        self.lib.last = self.lib.default_index(model).unwrap_or(0);
+        if let Some(c) = self.selected.clone() {
+            self.select_profile_for(&c);
+        } else {
+            self.changed_profile();
+        }
         self.auto = Default::default();
         self.shell.refresh = true;
         Ok(())
@@ -612,6 +561,9 @@ impl Polygon {
         }
         ui.row().w_fill().gap(12).children(|ui| {
             for (model, image, _) in &self.art {
+                if self.selected.as_ref().is_some_and(|c| c.model != *model) {
+                    continue;
+                }
                 let active = self.new_model == *model;
                 let (pressed, card) = ui
                     .column()
@@ -652,13 +604,20 @@ impl Polygon {
                         if *model != self.new_model {
                             continue;
                         }
-                        for (i, p) in self
+                        let mut entries: Vec<_> = self
                             .lib
                             .profiles
                             .iter()
                             .enumerate()
                             .filter(|(_, p)| p.controller_type == *model)
-                        {
+                            .collect();
+                        entries.sort_by_key(|(i, p)| {
+                            (
+                                !self.saved.protected(*i),
+                                !p.profile_name.eq_ignore_ascii_case(storage::WZ),
+                            )
+                        });
+                        for (i, p) in entries {
                             ui.row().items_center().gap(6).w_fill().children(|ui| {
                                 ui.image(icon).size(26, 26);
                                 let [r, g, b] = p.light_color.rgb();
@@ -706,10 +665,8 @@ impl Polygon {
                             "Choose New profile to start tuning both sticks."
                         },
                     );
-                    if let Some(route) = &self.route
-                        && ui.button("Stop output").clicked()
-                    {
-                        route.status.cancel();
+                    if self.route.is_some() && ui.button("Stop output").clicked() {
+                        self.stop_selected();
                     }
                     return;
                 }
@@ -719,13 +676,11 @@ impl Polygon {
                     .justify_between()
                     .children(|ui| {
                         title(ui, "Profile name");
-                        if let Some(route) = &self.route
-                            && ui.button("Stop output").clicked()
-                        {
-                            route.status.cancel();
+                        if self.route.is_some() && ui.button("Stop output").clicked() {
+                            self.stop_selected();
                         }
                     });
-                if self.lib.last == 0 {
+                if self.saved.protected(self.lib.last) {
                     ui.text(&self.profile().profile_name).font_semibold();
                 } else {
                     ui.text_input(&mut self.profile_mut().profile_name)
@@ -795,8 +750,8 @@ impl Polygon {
                         )
                     }
                 });
-                if self.lib.last != 0 {
-                    let blocked = self.auto.pending || self.route.is_some();
+                if !self.saved.protected(self.lib.last) {
+                    let blocked = self.auto.pending || self.output_count() > 0;
                     if ui
                         .button("Delete profile")
                         .danger()
@@ -836,7 +791,7 @@ impl Polygon {
             ui.switch(&mut self.lib.check, "Measure for two seconds on launch");
             ui.switch(
                 &mut self.lib.restore,
-                "Restore the last saved profile on launch",
+                "Restore each controller’s saved profile on launch",
             );
             if self.lib.restore {
                 ui.switch(
@@ -845,7 +800,7 @@ impl Polygon {
                 );
                 small(
                     ui,
-                    "Uses the last profile’s settings. USB rate changes still require confirmation.",
+                    "Matches saved USB ports. Keep controllers on the same ports.",
                 );
             }
             ui.switch(&mut self.lib.live, "Live plots in Stick tuning");
@@ -873,18 +828,20 @@ impl Polygon {
         panel(ui, |ui| {
             title(ui, "Windows integration");
             ui.switch(&mut self.lib.minimize_tray, "Minimize to tray");
-            ui.switch(&mut self.lib.close_tray, "Close to tray instead of exiting");
+            ui.switch(&mut self.lib.close_tray, "Close to tray when output is off");
             ui.switch(&mut self.lib.start_hidden, "Start hidden in the tray");
             ui.switch(&mut self.lib.notifications, "Allow Windows notifications");
             small(
                 ui,
-                "Save changes to apply. Use Open or Exit from the tray menu.",
+                "Active output stays in the tray. Choose Exit to stop the engine.",
             );
             ui.row().items_center().gap(12).children(|ui| {
                 let enabled = self.shell.startup == native::Startup::On;
                 if ui
                     .button(if enabled {
                         "Remove from startup"
+                    } else if self.shell.startup == native::Startup::Other {
+                        "Use this copy"
                     } else {
                         "Start with Windows"
                     })
@@ -903,9 +860,12 @@ impl Polygon {
                 small(
                     ui,
                     match self.shell.startup {
-                        native::Startup::Unavailable => "Unavailable or registered by another copy",
-                        native::Startup::On => "Registered for this user · changes immediately",
-                        native::Startup::Off => "Off · registers this copy immediately",
+                        native::Startup::Other => "Another Polygon copy starts with Windows",
+                        native::Startup::Unavailable => "Cannot manage this Windows startup entry",
+                        native::Startup::On => {
+                            "Registered · Windows may request approval at sign-in"
+                        }
+                        native::Startup::Off => "Off · Windows may request approval at sign-in",
                     },
                 );
             });
@@ -933,8 +893,8 @@ impl Polygon {
             row(
                 ui,
                 "Game output",
-                if self.route.is_some() {
-                    "Session open"
+                if self.output_count() > 0 {
+                    "Background engine active"
                 } else {
                     "Off"
                 },
@@ -974,7 +934,7 @@ impl Polygon {
             divider(ui);
             row(ui, "License", "GNU GPL v3 only");
             row(ui, "Interface", "CPUI by Chenyme and DEEIX AI");
-            row(ui, "Virtual controllers", "USB/IP for Windows and ViGEmBus");
+            row(ui, "Virtual controllers", "ViGEmBus");
             row(ui, "Controller visibility", "HidHide by Nefarius");
             row(ui, "USB polling", "HIDUSBF by LordOfMice");
             small(
@@ -1023,6 +983,7 @@ pub(super) fn goal_key(c: &Choice) -> Option<String> {
 impl Polygon {
     pub fn game_output(&mut self, ui: &mut Ui<'_>) {
         use routing::Mode;
+        let mut stop = false;
         if let Some(r) = &self.route {
             ui.request_repaint_after(std::time::Duration::from_millis(500));
             panel(ui, |ui| {
@@ -1040,15 +1001,18 @@ impl Polygon {
                             } else if n == 0 {
                                 "Connecting controller"
                             } else {
-                                "Sending tuned input"
+                                "Background engine · Sending tuned input"
                             },
                         );
                         if ui.button("Stop output").disabled(stopping).clicked() {
-                            r.status.cancel();
+                            stop = true;
                         }
                     });
                 row(ui, "Virtual controller", r.mode.name());
                 row(ui, "Session profile", &r.profile.profile_name);
+                if r.updates.applying.load(Ordering::Acquire) {
+                    small(ui, "Applying tuning to the connected controller…");
+                }
                 if r.status.light_failed.load(Ordering::Acquire) {
                     small(
                         ui,
@@ -1056,6 +1020,17 @@ impl Polygon {
                     );
                 }
                 row(ui, "Reports submitted", n.to_string());
+                if n > 0 {
+                    row(
+                        ui,
+                        "Longest gap · input / output",
+                        format!(
+                            "{} ms / {} ms",
+                            r.status.input_gap.longest_ms(),
+                            r.status.output_gap.longest_ms()
+                        ),
+                    );
+                }
                 if r.profile.actions.hide {
                     row(
                         ui,
@@ -1067,52 +1042,27 @@ impl Polygon {
                         },
                     );
                 }
-                if r.profile.actions.audio {
-                    row(
-                        ui,
-                        "Audio haptics",
-                        if r.status.audio_ready.load(Ordering::Acquire) {
-                            format!("{} frames sent", r.status.rendered.load(Ordering::Relaxed))
-                        } else {
-                            "Waiting for DualSense playback".into()
-                        },
-                    );
-                }
-                if r.mode == Mode::DualSense {
-                    row(
-                        ui,
-                        "Reports skipped",
-                        r.status.skipped.load(Ordering::Relaxed).to_string(),
-                    );
-                    row(
-                        ui,
-                        "Game feedback received",
-                        r.status.feedback.load(Ordering::Relaxed).to_string(),
-                    );
-                    row(
-                        ui,
-                        "Feedback forwarded",
-                        r.status.relayed.load(Ordering::Relaxed).to_string(),
-                    );
-                }
                 if self.profile().left_stick != r.profile.left_stick
                     || self.profile().right_stick != r.profile.right_stick
                 {
-                    ui.text("Profile changed. Stop and restart to use the new settings.")
+                    ui.text("Tuning changed. Use Save and apply on an enabled profile.")
                         .text_color(AMBER);
                 }
                 small(
                     ui,
-                    "Output continues while minimized. Stop before USB changes or calibration.",
+                    "Close to tray to keep playing. Stop output before changing USB settings or calibrating.",
                 );
             });
+            if stop {
+                self.stop_selected();
+            }
         } else {
             panel(ui, |ui| {
                 title(ui, "Physical input");
                 if let Some(c) = &self.selected {
-                    small(ui, c.title());
+                    small(ui, controllers::label(c));
                 } else {
-                    small(ui, "Select your wired controller on the USB polling page.");
+                    small(ui, "Select your wired controller on the Controller page.");
                 }
                 row(ui, "Profile", &self.profile().profile_name);
                 if ui
@@ -1120,60 +1070,26 @@ impl Polygon {
                     .disabled(self.busy())
                     .clicked()
                 {
-                    self.page = 2;
+                    self.page = 0;
                     self.request(Work::Scan);
                 }
             });
             panel(ui, |ui| {
                 title(ui, "Virtual controller");
-                let native = self.profile().controller_type == Model::DualSense;
-                if !native && self.mode == Mode::DualSense {
-                    self.mode = self.profile().actions.mode;
-                    if self.mode == Mode::DualSense {
-                        self.mode = Mode::Xbox;
-                    }
-                }
+                let native = self.profile().controller_type != Model::DualSenseEdge;
                 ui.row().items_center().gap(14).children(|ui| {
                     ui.select(
                         &mut self.mode,
-                        if !native {
-                            &[(Mode::Xbox, "Xbox 360"), (Mode::DS4, "DualShock 4")]
-                        } else {
-                            &[
-                                (Mode::DualSense, "DualSense"),
-                                (Mode::Xbox, "Xbox 360"),
-                                (Mode::DS4, "DualShock 4"),
-                            ]
-                        },
+                        &[(Mode::Xbox, "Xbox 360"), (Mode::DS4, "DualShock 4")],
                     )
                     .w(190);
-                    small(
-                        ui,
-                        if self.mode == Mode::DualSense {
-                            "USB/IP  ·  Local HID"
-                        } else {
-                            "ViGEmBus  ·  Legacy"
-                        },
-                    );
+                    small(ui, "ViGEmBus");
                 });
-                if self.mode == Mode::DualSense {
-                    ui.switch(
-                        &mut self.feedback,
-                        "Send game rumble and supported trigger effects to the DualSense",
-                    );
-                    ui.switch(
-                        &mut self.manual_audio,
-                        "Audio haptics · four-channel DualSense playback",
-                    );
-                } else {
-                    self.feedback = false;
-                    self.manual_audio = false;
+                if native {
                     small(
                         ui,
-                        "Standard buttons, sticks and triggers. No game feedback in compatibility mode.",
+                        "Start output before launching games that only detect controllers at launch.",
                     );
-                }
-                if native {
                     ui.switch(
                         &mut self.manual_hide,
                         "Hide physical controller during output",
@@ -1207,22 +1123,15 @@ impl Polygon {
                     let mut session = self.profile().clone();
                     session.actions = polygon_probe::profile::Actions {
                         mode: self.mode,
-                        feedback: self.feedback,
                         hide: self.manual_hide,
-                        audio: self.manual_audio,
                         ..Default::default()
                     };
                     self.auto = Default::default();
-                    match routing::Route::start(
-                        c,
-                        session,
-                        self.mode,
-                        self.feedback,
-                        ui.waker().clone(),
-                    ) {
+                    match routing::Route::start(c, session, self.mode, ui.waker().clone()) {
                         Ok(r) => {
-                            self.route = Some(r);
                             self.notice.clear();
+                            self.route = Some(r);
+                            self.remember_selected_output();
                             ui.request_repaint();
                         }
                         Err(e) => self.notice = format!("Cannot start output. {e}"),
@@ -1230,7 +1139,7 @@ impl Polygon {
                 }
                 small(
                     ui,
-                    "Start uses the current profile snapshot. Stop and restart after edits.",
+                    "Switch saved profiles with the same output mode to keep the controller connected.",
                 );
             });
         }
@@ -1238,7 +1147,7 @@ impl Polygon {
             title(ui, "Avoid duplicate input");
             small(
                 ui,
-                "Hiding requires HidHide with normal cloaking on. Only this session’s changes are undone.",
+                "Use Hide or Unhide on each Controller row. Existing HidHide entries are preserved.",
             );
             if ui
                 .button("Open HidHide Client")

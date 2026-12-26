@@ -6,7 +6,6 @@ Polygon by mfshaho. Built with Rust, CPUI by Chenyme and DEEIX AI, and vigem-cli
 
 These projects are distributed separately and retain their respective licenses.
 
-- [USB/IP for Windows](https://github.com/vadimgrn/usbip-win2) by vadimgrn
 - [ViGEmBus](https://github.com/nefarius/ViGEmBus) and [HidHide](https://github.com/nefarius/HidHide) by Nefarius
 - [HIDUSBF](https://github.com/LordOfMice/hidusbf) by LordOfMice
 

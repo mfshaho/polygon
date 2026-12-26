@@ -1,0 +1,82 @@
+{
+  "light_color": "Green",
+  "actions": {
+    "enabled": true,
+    "hz": 0,
+    "mode": "Xbox",
+    "hide": true
+  },
+  "version": 1,
+  "profile_name": "WZ Pro v1",
+  "controller_type": "DualSense",
+  "left_stick": {
+    "center_offset": {
+      "x": 127.5,
+      "y": 127.5
+    },
+    "inner_deadzone": 0.105,
+    "outer_deadzone": 0.5,
+    "axial_deadzone": 0,
+    "anti_deadzone": 0,
+    "curve_type": "custom",
+    "curve_points": [
+      [
+        0,
+        0
+      ],
+      [
+        0.25,
+        0.4
+      ],
+      [
+        0.5,
+        0.5
+      ],
+      [
+        0.75,
+        0.75
+      ],
+      [
+        1,
+        1
+      ]
+    ]
+  },
+  "right_stick": {
+    "center_offset": {
+      "x": 127.5,
+      "y": 127.5
+    },
+    "inner_deadzone": 0,
+    "outer_deadzone": 1,
+    "axial_deadzone": 0,
+    "anti_deadzone": 0,
+    "curve_type": "linear",
+    "curve_gamma": 0.7,
+    "curve_points": [
+      [
+        0,
+        0
+      ],
+      [
+        0.25,
+        0.25
+      ],
+      [
+        0.5,
+        0.5
+      ],
+      [
+        0.75,
+        0.75
+      ],
+      [
+        1,
+        1
+      ]
+    ]
+  },
+  "linked": false,
+  "device": null,
+  "game": null
+}

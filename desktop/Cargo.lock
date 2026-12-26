@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "polygon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpui",
  "cpui-desktop",
@@ -1757,13 +1757,12 @@ dependencies = [
  "serde",
  "serde_json",
  "vigem-client",
- "windows",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "polygon-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",

@@ -1,10 +1,14 @@
+mod access;
 mod automation;
+mod controllers;
 mod design;
+mod engine;
 mod native;
 mod pages;
 mod routing;
 mod setup;
 mod shell;
+mod startup;
 mod storage;
 mod tuning;
 mod updates;
@@ -17,7 +21,7 @@ use std::{collections::VecDeque, path::PathBuf, sync::atomic::Ordering};
 use storage::Library;
 use worker::{Job, Outcome, Report, Work};
 const TABS: [(&str, IconName); 8] = [
-    ("Dashboard", IconName::Modules),
+    ("Controller", IconName::Modules),
     ("Stick tuning", IconName::Locate),
     ("USB polling", IconName::Usb),
     ("Profiles", IconName::Layers),
@@ -27,15 +31,16 @@ const TABS: [(&str, IconName); 8] = [
     ("Updates", IconName::Download),
 ];
 struct Polygon {
+    welcome: bool,
     updater: updates::Updater,
     setup: setup::Setup,
     advanced: bool,
     auto: automation::Activation,
+    startup_restore: startup::Restore,
+    sessions: Vec<controllers::Session>,
     route: Option<routing::Route>,
     mode: routing::Mode,
-    feedback: bool,
     manual_hide: bool,
-    manual_audio: bool,
     new_model: Model,
     art: [(Model, Bitmap, Bitmap); 3],
     choices: Vec<Choice>,
@@ -89,15 +94,16 @@ impl Polygon {
         }
         let p = &lib.profiles[lib.last];
         Self {
+            welcome: false,
             updater: Default::default(),
             setup: Default::default(),
             advanced: false,
             auto: Default::default(),
+            startup_restore: Default::default(),
+            sessions: vec![],
             route: None,
             mode: Default::default(),
-            feedback: false,
             manual_hide: false,
-            manual_audio: false,
             shell: shell::Shell::default(),
             new_model: lib.profiles[lib.last].controller_type,
             art: controllers(),
@@ -140,6 +146,8 @@ impl Polygon {
     }
     fn changed_profile(&mut self) {
         self.new_model = self.profile().controller_type;
+        self.mode = self.profile().actions.mode;
+        self.manual_hide = self.profile().actions.hide;
         self.advanced = self.profile().device.is_some() || self.profile().game.is_some();
         self.cal = None;
         self.drag = None;
@@ -154,6 +162,7 @@ impl Polygon {
         }
     }
     fn save(&mut self) {
+        self.remember_profile();
         self.notice = match self
             .dir
             .as_ref()
@@ -169,7 +178,7 @@ impl Polygon {
         };
     }
     fn request(&mut self, work: Work) {
-        if self.route.is_some() {
+        if self.route.is_some() && work != Work::Scan {
             self.notice = "Stop game output before starting a measurement.".into();
             return;
         }
@@ -211,13 +220,6 @@ impl Polygon {
         self.cal = None;
         self.shell.refresh = true;
     }
-    fn choose(&mut self, c: Choice) {
-        self.clear_target();
-        self.new_model = c.model;
-        self.selected = Some(c);
-        self.choices.clear();
-        self.request(Work::Measure(2))
-    }
     fn live(&self) -> bool {
         !self.auto.pending
             && self.route.is_none()
@@ -232,8 +234,18 @@ impl Polygon {
         self.shell.refresh = true;
         match result {
             Ok(Outcome::Choices(c)) => {
-                self.clear_target();
                 self.choices = c;
+                if let Some(selected) = &self.selected
+                    && !self.choices.contains(selected)
+                {
+                    self.clear_target();
+                }
+                self.shell.refresh = true;
+                for s in &self.sessions {
+                    if !self.choices.contains(&s.choice) {
+                        s.route.status.cancel();
+                    }
+                }
                 self.notice = if self.choices.is_empty() {
                     "No supported USB controllers found. Connect a controller and scan again."
                 } else {
@@ -241,12 +253,28 @@ impl Polygon {
                 }
                 .into();
             }
-            Ok(Outcome::Report(r)) => {
+            Ok(Outcome::Report(mut r)) => {
+                if self.selected.as_ref().is_some_and(|c| *c != r.choice) {
+                    self.error = "Controller selection changed. Scan USB again.".into();
+                    self.report = None;
+                    return;
+                }
+                if !r.connected.is_empty() {
+                    self.choices = std::mem::take(&mut r.connected);
+                }
                 if self.page != 3 {
                     self.new_model = r.choice.model;
                 }
+                if self.selected.is_none()
+                    && !self.auto.pending
+                    && !(self.lib.restore && self.profile().controller_type == r.choice.model)
+                {
+                    self.select_profile_for(&r.choice);
+                }
+                if !self.choices.contains(&r.choice) {
+                    self.choices.push(r.choice.clone());
+                }
                 self.selected = Some(r.choice.clone());
-                self.choices.clear();
                 self.raw = Some(r.raw);
                 self.report = Some(r);
                 self.error.clear();
@@ -258,7 +286,11 @@ impl Polygon {
             Ok(x) => self.cal = Some(x),
             Err(e) => {
                 self.error = e.to_string();
-                self.clear_target();
+                if self.route.is_some() {
+                    return;
+                }
+                self.watch = None;
+                self.removed = Default::default();
                 self.raw = None;
                 self.report = None;
             }
@@ -269,11 +301,11 @@ impl Polygon {
             return;
         }
         self.hidden = app.is_window_minimized(Window::MAIN) || !app.is_window_visible(Window::MAIN);
+        self.poll_sessions();
+        self.poll_restore(app.waker());
         if let Some(result) = self.route.as_mut().and_then(routing::Route::finish) {
             self.route = None;
-            self.feedback = false;
             self.manual_hide = false;
-            self.manual_audio = false;
             self.notice = match result {
                 Ok(()) => "Game output stopped.".into(),
                 Err(e) => {
@@ -283,13 +315,20 @@ impl Polygon {
                 }
             };
         }
+        if !self.started && !self.hidden && self.output_count() > 0 {
+            self.started = true;
+        }
         if !self.started && !self.hidden {
             self.started = true;
-            if self.lib.check {
-                self.request(Work::Measure(2))
-            }
+            self.request(if self.lib.check {
+                Work::Measure(2)
+            } else {
+                Work::Scan
+            });
         }
         if self.removed.swap(false, Ordering::AcqRel) {
+            self.auto = Default::default();
+            self.choices.retain(|c| Some(c) != self.selected.as_ref());
             self.clear_target();
             self.requested = None;
             self.error = "Controller disconnected".into();
@@ -389,7 +428,7 @@ impl Polygon {
                     ui.icon(IconName::Lock).size(15).text_color(DIM);
                     small(
                         ui,
-                        if self.route.is_some() {
+                        if self.output_count() > 0 {
                             "Output session"
                         } else {
                             "Output off"
@@ -406,14 +445,24 @@ impl Polygon {
             .children(|ui| {
                 ui.text(TABS[self.page].0).font_bold().text_size(26);
                 ui.row().items_center().gap(10).children(|ui| {
-                    if self.page == 0 || self.page == 2 {
-                        if self.page == 0 {
+                    if (self.page == 0 || self.page == 2) && self.selected.is_some() {
+                        if self.page == 0
+                            && self
+                                .selected
+                                .as_ref()
+                                .is_some_and(|c| c.model == self.profile().controller_type)
+                        {
                             let mut index = self.lib.last;
                             let items: Vec<_> = self
                                 .lib
                                 .profiles
                                 .iter()
                                 .enumerate()
+                                .filter(|(_, p)| {
+                                    self.selected
+                                        .as_ref()
+                                        .is_some_and(|c| p.controller_type == c.model)
+                                })
                                 .map(|(i, p)| (i, p.profile_name.as_str()))
                                 .collect();
                             ui.select(&mut index, &items).w(242);
@@ -424,9 +473,9 @@ impl Polygon {
                                 ui.waker().wake();
                             }
                         }
-                        if let Some(route) = &self.route {
+                        if self.route.is_some() {
                             if ui.button("Stop output").clicked() {
-                                route.status.cancel();
+                                self.stop_selected();
                             }
                         } else if self.page == 0
                             && self.profile().actions.enabled
@@ -462,27 +511,31 @@ impl Polygon {
                             }
                         }
                     }
-                    if (self.page != 3 || self.new_model == self.profile().controller_type)
+                    if (self.selected.is_some() || !matches!(self.page, 1 | 3 | 5) || self.offline)
+                        && (self.page != 3 || self.new_model == self.profile().controller_type)
                         && (!matches!(self.page, 0 | 2 | 6 | 7) || self.lib != self.saved)
                     {
                         if self.saved != self.lib {
                             small(ui, "Unsaved changes");
                         }
                         if ui
-                            .button(if self.page == 3 && self.profile().actions.enabled {
-                                "Save and apply"
-                            } else {
-                                "Save changes"
-                            })
+                            .button(
+                                if matches!(self.page, 1 | 3) && self.profile().actions.enabled {
+                                    "Save and apply"
+                                } else {
+                                    "Save changes"
+                                },
+                            )
                             .disabled(self.auto.pending)
                             .primary()
                             .icon(IconName::Save)
                             .clicked()
                         {
                             self.save();
-                            if self.page == 3
+                            if matches!(self.page, 1 | 3)
                                 && self.saved == self.lib
-                                && self.profile().actions.enabled
+                                && (self.profile().actions.enabled
+                                    || (self.page == 3 && self.route.is_some()))
                             {
                                 self.queue_profile();
                                 ui.waker().wake();
@@ -495,8 +548,10 @@ impl Polygon {
             ui.text(&self.notice).text_color(AMBER);
         }
         if !self.error.is_empty() && self.page <= 2 {
-            ui.row().gap(10).items_center().children(|ui| {
-                ui.text(&self.error).text_color(AMBER);
+            ui.column().gap(6).children(|ui| {
+                for part in self.error.lines() {
+                    ui.text(part).text_color(AMBER);
+                }
                 if ui.button("Retry").clicked() {
                     self.request(Work::Measure(2))
                 }
@@ -506,7 +561,8 @@ impl Polygon {
 }
 impl Polygon {
     fn handle_close(&mut self, tray_available: bool) -> bool {
-        if self.saved.close_tray && tray_available {
+        if (self.saved.close_tray || self.output_count() > 0 || self.auto.pending) && tray_available
+        {
             self.shell.hide = true;
             if let Some(w) = &self.shell.waker {
                 w.wake()
@@ -526,8 +582,11 @@ impl App for Polygon {
             app.quit();
             return;
         }
-        if self.integrate(app) {
+        if self.integrate(app) && !self.welcome {
             self.poll(app)
+        }
+        if let Some(r) = &self.route {
+            r.updates.background.store(self.hidden, Ordering::Relaxed);
         }
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -563,6 +622,10 @@ impl App for Polygon {
             }
         }
         self.poll_setup(ui);
+        if self.welcome {
+            self.onboarding(ui);
+            return;
+        }
         let page = self.page;
         let work = self.requested;
         let live = self.live();
@@ -574,12 +637,36 @@ impl App for Polygon {
                 ui.key(self.page, |ui| {
                     ui.scroll().w_fill().h_fill().p(24).gap(18).children(|ui| {
                         self.header(ui);
+                        if matches!(self.page, 0 | 2) {
+                            self.connected(ui);
+                        }
+                        if matches!(self.page, 0 | 1 | 2 | 3 | 5) {
+                            if let Some(c) = &self.selected {
+                                if !matches!(self.page, 0 | 2) {
+                                    ui.row().gap(12).items_center().children(|ui| {
+                                        small(ui, controllers::label(c));
+                                        if ui.button("Switch controller").link().clicked() {
+                                            self.page = 0;
+                                        }
+                                    });
+                                }
+                            } else if !self.offline {
+                                if !matches!(self.page, 0 | 2) {
+                                    self.connected(ui);
+                                }
+                                self.activation_box(ui);
+                                if self.setup.alert {
+                                    self.setup_page(ui);
+                                }
+                                return;
+                            }
+                        }
                         self.activation_box(ui);
                         if self.setup.alert && self.page != 6 {
                             self.setup_page(ui);
                         }
                         match self.page {
-                            0 => self.dashboard(ui),
+                            0 => self.controller_page(ui),
                             1 => self.tuning(ui),
                             2 => self.usb(ui),
                             3 => self.profiles(ui),

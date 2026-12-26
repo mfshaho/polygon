@@ -63,7 +63,11 @@ fn ds4(b: &[u8; 64]) -> DS4Report {
     }
 }
 fn compat(mode: Mode, c: &Choice, pair: Pair, status: &Status) -> io::Result<()> {
-    let client = Client::connect().map_err(Error::other)?;
+    let client = Client::connect().map_err(|e| {
+        Error::other(format!(
+            "ViGEmBus unavailable ({e}). Check Setup and restart Windows after installation."
+        ))
+    })?;
     macro_rules! send {
         ($ty:ident,$id:ident,$map:ident,$prime:expr) => {{
             let mut target = $ty::new(client, TargetId::$id);
@@ -105,10 +109,10 @@ fn compat(mode: Mode, c: &Choice, pair: Pair, status: &Status) -> io::Result<()>
             })
         ),
         Mode::DS4 => send!(DualShock4Wired, DUALSHOCK4_WIRED, ds4, None),
-        Mode::DualSense => Err(Error::other("Select a compatibility target")),
     }
 }
 pub struct Route {
+    pub(super) updates: Arc<engine::Updates>,
     ended: Arc<std::sync::atomic::AtomicBool>,
     pub status: Arc<Status>,
     pub profile: Profile,
@@ -116,86 +120,31 @@ pub struct Route {
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 impl Route {
-    pub fn start(
-        c: Choice,
-        profile: Profile,
-        mode: Mode,
-        feedback: bool,
-        wake: cpui::Waker,
-    ) -> io::Result<Self> {
-        if !output::supported_source(&c)
-            || c.model != profile.controller_type
-            || (c.model != Model::DualSense && (mode == Mode::DualSense || feedback))
-        {
+    pub fn start(c: Choice, profile: Profile, mode: Mode, wake: cpui::Waker) -> io::Result<Self> {
+        if !output::supported_source(&c) || c.model != profile.controller_type {
             return Err(Error::other("Unsupported source or mismatched profile"));
         }
-        let pair = profile.compile().map_err(Error::other)?;
-        let hide = profile.actions.hide;
-        let color = profile.light_color;
+        profile.compile().map_err(Error::other)?;
+        if profile.actions.mode != mode {
+            return Err(Error::other("Output settings changed"));
+        }
         let status = Arc::new(Status::default());
-        let pcm = (profile.actions.audio && mode == Mode::DualSense)
-            .then(|| status.enable_audio())
-            .transpose()?;
         let s = status.clone();
+        let updates = Arc::new(engine::Updates::default());
+        let requests = updates.clone();
+        let initial = profile.clone();
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signal = ended.clone();
         let thread = std::thread::Builder::new()
-            .name("game-output".into())
+            .name("engine-link".into())
             .spawn(move || {
-                let result = std::thread::scope(|scope| {
-                    // Keep the virtual device absent until the guard has verified both lists.
-                    let lease = hide.then(|| scope.spawn(|| watch_visibility(&c, &s)));
-                    if let Some(t) = lease.as_ref() {
-                        while !s.hidden.load(Ordering::Acquire)
-                            && !t.is_finished()
-                            && !s.stop.load(Ordering::Acquire)
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        if !s.hidden.load(Ordering::Acquire) || s.stop.load(Ordering::Acquire) {
-                            return lease
-                                .unwrap()
-                                .join()
-                                .map_err(|_| Error::other("Visibility guard failed"))?;
-                        }
-                    }
-                    let _light = if c.model == Model::DualSense {
-                        let light = output::Lightbar::start(&c, color);
-                        s.light_failed.store(light.is_err(), Ordering::Release);
-                        light.ok()
-                    } else {
-                        None
-                    };
-                    let audio = pcm.map(|rx| {
-                        scope.spawn(|| {
-                            let result = native::audio::run(&c, &s, rx);
-                            if result.is_err() {
-                                s.cancel()
-                            }
-                            result
-                        })
-                    });
-                    let run = if mode == Mode::DualSense {
-                        output::route(&c, pair, &s, feedback)
-                    } else {
-                        compat(mode, &c, pair, &s)
-                    };
-                    s.cancel();
-                    if let Some(t) = audio {
-                        t.join()
-                            .map_err(|_| Error::other("Audio worker failed"))??;
-                    }
-                    if let Some(t) = lease {
-                        t.join()
-                            .map_err(|_| Error::other("Visibility guard failed"))??;
-                    }
-                    run
-                });
+                let result = engine::connect(c.selection_id(), initial, &s, &requests);
                 signal.store(true, Ordering::Release);
                 wake.wake();
                 result
             })?;
         Ok(Self {
+            updates,
             ended,
             status,
             profile,
@@ -219,11 +168,73 @@ impl Drop for Route {
     fn drop(&mut self) {
         self.status.cancel();
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
 }
-fn watch_visibility(c: &Choice, s: &Status) -> io::Result<()> {
+pub(super) fn run(
+    c: &Choice,
+    profile: &Profile,
+    s: &Status,
+    hide: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    let mode = profile.actions.mode;
+    let pair = profile.compile().map_err(Error::other)?;
+    std::thread::scope(|scope| {
+        let lease = (c.model != Model::DualSenseEdge).then(|| {
+            scope.spawn(|| {
+                while !s.stop.load(Ordering::Acquire) {
+                    if hide.load(Ordering::Acquire) {
+                        if !wait_for_input(s)? {
+                            break;
+                        }
+                        watch_visibility(c, s, hide)?;
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                    }
+                }
+                Ok::<_, Error>(())
+            })
+        });
+        let run = compat(mode, c, pair, s);
+        s.cancel();
+        if let Some(t) = lease {
+            t.join()
+                .map_err(|_| Error::other("Visibility guard failed"))??;
+        }
+        run
+    })
+}
+fn wait_for_input(s: &Status) -> io::Result<bool> {
+    let start = std::time::Instant::now();
+    while !s.stop.load(Ordering::Acquire) {
+        if s.delivered.load(Ordering::Acquire) > 0 {
+            return Ok(true);
+        }
+        if start.elapsed().as_secs() >= 10 {
+            s.cancel();
+            return Err(Error::other(
+                "Virtual input timed out. Physical controller left visible.",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(false)
+}
+#[test]
+fn handoff_requires_live_output() {
+    let s = Status::default();
+    s.delivered.store(1, Ordering::Release);
+    assert!(wait_for_input(&s).unwrap());
+    s.cancel();
+    assert!(!wait_for_input(&s).unwrap());
+}
+fn watch_visibility(
+    c: &Choice,
+    s: &Status,
+    hide: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
     use std::{
         io::{BufRead, BufReader},
         os::windows::process::CommandExt,
@@ -233,7 +244,7 @@ fn watch_visibility(c: &Choice, s: &Status) -> io::Result<()> {
     let result = (|| {
         let mut attempts = 0;
         let mut child = loop {
-            if s.stop.load(Ordering::Acquire) {
+            if s.stop.load(Ordering::Acquire) || !hide.load(Ordering::Acquire) {
                 return Ok(());
             }
             attempts += 1;
@@ -261,7 +272,7 @@ fn watch_visibility(c: &Choice, s: &Status) -> io::Result<()> {
                 return Err(Error::other(match line.trim() {
                     "MODE" => "Enable normal cloaking in HidHide and disable inverse mode.",
                     "RECOVERY" => "HidHide cleanup pending. Reopen the original Polygon build.",
-                    "SOURCE" => "DualSense changed. Reconnect it and select the profile again.",
+                    "SOURCE" => "Controller changed. Reconnect it and select the profile again.",
                     _ => {
                         "HidHide could not verify the app and device lists. Close HidHide Client and retry."
                     }
@@ -270,7 +281,7 @@ fn watch_visibility(c: &Choice, s: &Status) -> io::Result<()> {
             std::thread::sleep(Duration::from_millis(350 * attempts));
         };
         s.hidden.store(true, Ordering::Release);
-        while !s.stop.load(Ordering::Acquire) {
+        while !s.stop.load(Ordering::Acquire) && hide.load(Ordering::Acquire) {
             if child.try_wait()?.is_some() {
                 return Err(Error::other("Visibility guard exited unexpectedly"));
             }
@@ -318,6 +329,7 @@ mod tests {
     fn wired_ds4_readback() {
         use std::time::Duration;
         let outcome = automation::measure(
+            None,
             Model::DualShock4,
             0,
             &std::sync::atomic::AtomicBool::new(false),
@@ -392,11 +404,293 @@ mod tests {
         assert!(matches >= 10);
     }
     #[test]
+    #[ignore = "one wired DualSense, temporary Xbox output, green lightbar and reset"]
+    fn persistent_xbox() {
+        use std::time::{Duration, Instant};
+        let Outcome::Report(report) =
+            automation::measure(None, Model::DualSense, 0, &Default::default()).unwrap()
+        else {
+            panic!("Missing DualSense")
+        };
+        assert_eq!(report.pipe.unwrap().port, 3);
+        let before = fresh_slots();
+        let mut app = Polygon::new(None);
+        for (i, d) in [0.0, 0.1, 0.2].into_iter().enumerate() {
+            let mut p = Profile {
+                profile_name: format!("Transient {i}"),
+                ..Default::default()
+            };
+            p.actions.enabled = true;
+            p.actions.mode = Mode::Xbox;
+            p.left_stick.inner_deadzone = d;
+            p.right_stick.inner_deadzone = d;
+            app.lib.profiles.push(p)
+        }
+        app.lib.last = 1;
+        app.saved = app.lib.clone();
+        let mut route = Route::start(
+            report.choice,
+            app.profile().clone(),
+            Mode::Xbox,
+            cpui::Waker::new(|| {}),
+        )
+        .unwrap();
+        let start = Instant::now();
+        while route.status.delivered.load(Ordering::Acquire) < 250 {
+            if let Some(result) = route.finish() {
+                panic!("Engine stopped: {result:?}")
+            }
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let live = fresh_slots();
+        let ids: Vec<_> = (0..4)
+            .filter(|&i| before[i].is_none() && live[i].is_some())
+            .collect();
+        assert_eq!(ids.len(), 1);
+        let slot = ids[0];
+        let status = route.status.clone();
+        app.route = Some(route);
+        let mut samples = 0;
+        for i in [1, 2, 3, 1] {
+            let prev = status.delivered.load(Ordering::Acquire);
+            assert!(app.switch_saved(&i.to_string()));
+            if i == 2 {
+                assert!(!app.handle_close(true));
+                assert!(app.shell.hide);
+            }
+            let r = app.route.as_ref().unwrap();
+            assert_eq!(r.profile, app.lib.profiles[i]);
+            assert!(Arc::ptr_eq(&r.status, &status));
+            r.updates.background.store(i == 2, Ordering::Release);
+            for _ in 0..100 {
+                assert!(native::xinput_sticks()[slot].is_some(), "Xbox slot lost");
+                samples += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!r.updates.applying.load(Ordering::Acquire));
+            let now = status.delivered.load(Ordering::Acquire);
+            assert!(now > prev + 500);
+            println!(
+                "profile {i} slot {slot} submitted {now} peak gap {} ms",
+                status.output_gap.longest_ms()
+            );
+        }
+        status.cancel();
+        let mut r = app.route.take().unwrap();
+        let end = Instant::now();
+        loop {
+            if let Some(result) = r.finish() {
+                result.unwrap();
+                break;
+            }
+            assert!(end.elapsed().as_secs() < 5);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(fresh_slots()[slot].is_none());
+        println!("{samples} Windows checks, slot removed");
+    }
+    #[test]
+    #[ignore = "two wired controllers, two temporary Xbox targets, DualSense RGB only"]
+    fn simultaneous_xbox() {
+        use std::time::Duration;
+        let sleep = || std::thread::sleep(Duration::from_millis(60));
+        let before = fresh_slots().map(|v| v.is_some());
+        assert!(before.iter().filter(|v| !**v).count() >= 2);
+        let all = polygon_probe::device::controllers().unwrap();
+        let mut app = Polygon::new(None);
+        app.offline = true;
+        let mut live = Vec::new();
+        for (model, center) in [(Model::DualSense, 110.), (Model::DualShock4, 145.)] {
+            let choices: Vec<_> = all
+                .iter()
+                .filter(|c| c.model == model && output::supported_source(c))
+                .collect();
+            assert_eq!(choices.len(), 1);
+            let c = choices[0];
+            app.choose(c.clone());
+            let outcome = automation::measure(Some(c), model, 0, &Default::default()).unwrap();
+            let Outcome::Report(ref r) = outcome else {
+                panic!("Missing USB measurement")
+            };
+            assert!(r.choice == *c);
+            if model == Model::DualSense {
+                assert_eq!(r.pipe.unwrap().port, 3);
+            }
+            println!("{} measured {:.1} Hz", model.name(), r.stats.rate());
+            app.finish(Ok(outcome));
+            let mut p = Profile {
+                controller_type: model,
+                profile_name: format!("Test {}", model.name()),
+                ..Default::default()
+            };
+            p.left_stick.center_offset.x = center;
+            p.actions.enabled = true;
+            assert!(!p.actions.hide && p.actions.hz == 0 && p.actions.mode == Mode::Xbox);
+            app.lib.last = app.lib.profiles.len();
+            app.lib.profiles.push(p.clone());
+            app.saved = app.lib.clone();
+            app.changed_profile();
+            let mut route =
+                Route::start(c.clone(), p.clone(), Mode::Xbox, cpui::Waker::new(|| {})).unwrap();
+            for _ in 0..80 {
+                if let Some(r) = route.finish() {
+                    panic!("Early stop {r:?}")
+                }
+                if route.status.delivered.load(Ordering::Acquire) > 200 {
+                    break;
+                }
+                sleep();
+            }
+            assert!(route.status.delivered.load(Ordering::Acquire) > 200);
+            let slots = fresh_slots();
+            let prior = live
+                .first()
+                .map(|(_, _, _, i): &(Choice, Profile, Arc<Status>, usize)| *i);
+            let new: Vec<_> = (0..4)
+                .filter(|&i| !before[i] && slots[i].is_some() && Some(i) != prior)
+                .collect();
+            assert_eq!(new.len(), 1);
+            live.push((c.clone(), p, route.status.clone(), new[0]));
+            app.route = Some(route);
+        }
+        assert_eq!(app.output_count(), 2);
+        for i in [0, 1] {
+            app.choose(live[i].0.clone());
+            assert!(Arc::ptr_eq(&app.route.as_ref().unwrap().status, &live[i].2));
+            live[i].1.right_stick.inner_deadzone = 0.25;
+            live[i].1.left_stick.center_offset.x += 6.;
+            *app.profile_mut() = live[i].1.clone();
+            app.saved = app.lib.clone();
+            app.queue_profile();
+            sleep();
+            sleep();
+            let start: Vec<_> = live
+                .iter()
+                .map(|v| v.2.delivered.load(Ordering::Acquire))
+                .collect();
+            let pairs: Vec<_> = live.iter().map(|v| v.1.compile().unwrap()).collect();
+            let mut matched = [0; 2];
+            for _ in 0..15 {
+                sleep();
+                let slots = fresh_slots();
+                for (j, (_, _, status, slot)) in live.iter().enumerate() {
+                    let raw = status.axes().unwrap();
+                    let [[x, y], [u, v]] = pairs[j].apply(raw);
+                    let a = [x, y, u, v].map(|t| x_axis(((t + 1.) * 127.5).round() as u8));
+                    let expected = [a[0], a[1].saturating_neg(), a[2], a[3].saturating_neg()];
+                    if slots[*slot]
+                        .unwrap()
+                        .iter()
+                        .zip(expected)
+                        .all(|(x, y)| x.abs_diff(y) <= 1024)
+                    {
+                        matched[j] += 1;
+                    }
+                }
+            }
+            for (j, (c, _, status, slot)) in live.iter().enumerate() {
+                let delta = status.delivered.load(Ordering::Acquire) - start[j];
+                println!(
+                    "{} slot {} reports {} matched {}/15",
+                    c.model.name(),
+                    slot,
+                    delta,
+                    matched[j]
+                );
+                assert!(delta > 50 && matched[j] >= 8);
+            }
+        }
+        assert!(!app.handle_close(true));
+        drop(app.route.take());
+        let remaining = fresh_slots();
+        assert!(remaining[live[1].3].is_none() && remaining[live[0].3].is_some());
+        let n = live[0].2.delivered.load(Ordering::Acquire);
+        for _ in 0..7 {
+            sleep();
+        }
+        assert!(live[0].2.delivered.load(Ordering::Acquire) > n);
+        drop(app);
+        assert_eq!(fresh_slots().map(|v| v.is_some()), before);
+        println!("Independent stop and original XInput slots verified");
+    }
+    #[test]
+    fn controller_picker_isolates_three_sessions() {
+        let mut app = Polygon::new(None);
+        app.offline = true;
+        let mut statuses = vec![];
+        for (port, pid) in [(3, 0x0ce6), (4, 0x09cc), (5, 0x09cc)] {
+            let c = Choice {
+                target: polygon_probe::usb::Target {
+                    vid: 0x054c,
+                    pid,
+                    mi: 3,
+                },
+                model: Model::sony(0x054c, pid).unwrap(),
+                instance: format!("test-{port}"),
+                location: Some(format!("USBROOT(0)#USB({port})")),
+            };
+            app.choose(c.clone());
+            assert_eq!(app.profile().controller_type, c.model);
+            assert!(app.route.is_none());
+            let mut p = Profile {
+                controller_type: c.model,
+                profile_name: format!("Player {}", port - 2),
+                ..Default::default()
+            };
+            p.actions.enabled = true;
+            p.actions.hide = port == 3;
+            app.lib.last = app.lib.profiles.len();
+            app.lib.profiles.push(p.clone());
+            app.remember_profile();
+            app.saved = app.lib.clone();
+            app.changed_profile();
+            let status = Arc::new(Status::default());
+            status.delivered.store(100, Ordering::Release);
+            app.route = Some(Route {
+                status: status.clone(),
+                updates: Default::default(),
+                profile: p,
+                mode: Mode::Xbox,
+                thread: None,
+                ended: Default::default(),
+            });
+            app.choices.push(c);
+            statuses.push(status);
+        }
+        app.finish(Ok(Outcome::Choices(app.choices.clone())));
+        assert_eq!(app.sessions.len(), 2);
+        assert!(!app.switch_saved("1"));
+        for i in [1, 0, 2, 1] {
+            app.choose(app.choices[i].clone());
+            assert!(Arc::ptr_eq(
+                &app.route.as_ref().unwrap().status,
+                &statuses[i]
+            ));
+            assert_eq!(app.profile().profile_name, format!("Player {}", i + 1));
+            assert_eq!(app.output_count(), 3);
+        }
+        assert!(statuses.iter().all(|s| !s.stop.load(Ordering::Acquire)));
+        crate::tests::draw(&mut app, 940, 610, 1., false);
+        crate::tests::draw(&mut app, 1100, 900, 1., true);
+        drop(app.route.take());
+        assert!(statuses[1].stop.load(Ordering::Acquire));
+        assert!(!app.handle_close(true));
+        assert!(!statuses[0].stop.load(Ordering::Acquire));
+        assert!(!statuses[2].stop.load(Ordering::Acquire));
+        app.choose(app.choices[0].clone());
+        app.choose(app.choices[1].clone());
+        assert_eq!(app.profile().profile_name, "Player 2");
+        drop(app);
+        assert!(statuses.iter().all(|s| s.stop.load(Ordering::Acquire)));
+    }
+    #[test]
     fn tray_close_preserves_session() {
         let mut app = Polygon::new(None);
-        app.saved.close_tray = true;
+        app.saved.close_tray = false;
         let status = Arc::new(Status::default());
         app.route = Some(Route {
+            updates: Default::default(),
             status: status.clone(),
             profile: app.profile().clone(),
             mode: Mode::Xbox,
@@ -407,6 +701,45 @@ mod tests {
         assert!(app.shell.hide);
         assert!(!status.stop.load(Ordering::Acquire));
         drop(app);
+        assert!(status.stop.load(Ordering::Acquire));
+    }
+    #[test]
+    fn saved_switch_keeps_engine_and_rejects_device_change() {
+        let mut app = Polygon::new(None);
+        let mut a = Profile::default();
+        a.actions.enabled = true;
+        a.actions.mode = Mode::Xbox;
+        let mut b = a.clone();
+        b.profile_name = "Second".into();
+        b.left_stick.inner_deadzone = 0.2;
+        b.light_color = polygon_probe::profile::LightColor::Blue;
+        let mut c = b.clone();
+        c.actions.mode = Mode::DS4;
+        c.profile_name = "Third".into();
+        app.lib.profiles.extend([a.clone(), b.clone(), c]);
+        app.lib.last = 1;
+        app.saved = app.lib.clone();
+        let status = Arc::new(Status::default());
+        status.delivered.store(2345, Ordering::Release);
+        app.route = Some(Route {
+            updates: Default::default(),
+            status: status.clone(),
+            profile: a,
+            mode: Mode::Xbox,
+            ended: Default::default(),
+            thread: None,
+        });
+        assert!(app.switch_saved("2"));
+        let r = app.route.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&r.status, &status));
+        assert_eq!(r.profile, b);
+        assert!(r.updates.applying.load(Ordering::Acquire));
+        assert!(!app.auto.pending);
+        assert!(!app.switch_saved("3"));
+        assert_eq!(app.route.as_ref().unwrap().profile, b);
+        assert!(!status.stop.load(Ordering::Acquire));
+        assert_eq!(status.delivered.load(Ordering::Acquire), 2345);
+        assert!(app.switch_saved("0"));
         assert!(status.stop.load(Ordering::Acquire));
     }
     #[test]

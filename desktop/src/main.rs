@@ -4,6 +4,9 @@ mod guard;
 #[cfg(test)]
 mod tests;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--output-engine") {
+        return Ok(engine::serve()?);
+    }
     if std::env::args().nth(1).as_deref() == Some("--visibility-guard") {
         let result = guard::run(Some(
             std::env::args().nth(2).ok_or("No selection")?.parse()?,
@@ -19,6 +22,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = writeln!(std::io::stdout(), "{code}");
         }
         return Ok(result?);
+    }
+    if !native::administrator_start()? {
+        return Ok(());
     }
     use cpui_desktop::{Acquired, SingleInstance};
     let instance =
@@ -37,7 +43,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "HidHide recovery pending. Check the physical controller in HidHide Client.".into();
     }
     app.offer_preset();
-    app.resume_saved();
+    app.welcome = !app.lib.onboarded
+        && app
+            .dir
+            .as_ref()
+            .is_some_and(|d| !d.join("library.json").exists());
+    if !app.welcome {
+        app.resume_saved();
+    }
     app.shell.instance = Some(instance);
     app.shell.startup = native::startup();
     app.shell.geometry = shell::Geometry::load(app.dir.clone());
@@ -52,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .shell
         .geometry
         .apply(options)
-        .visible(!app.lib.start_hidden);
+        .visible(app.welcome || !app.lib.start_hidden);
     cpui::run(options, app)?;
     Ok(())
 }

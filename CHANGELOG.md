@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.1 · Windows x64 preview
+
+- Added a protected Default and independent WZ Pro v1 for DualSense, DualShock 4 and DualSense Edge. Deleting a preset leaves other models and their USB assignments intact.
+
+- Hide or unhide a wired DualSense and DualShock 4 independently while both virtual outputs stay connected.
+- Restore saved profiles, output modes and visibility per USB port at sign-in. Stop disables resume for that port. Exiting Polygon preserves the choices.
+
+- Replaced Dashboard with Controller. Select by USB device and port to edit profiles, tune sticks and check polling.
+- Run simultaneous virtual controllers. Switching the editor preserves the other sessions. Each output has its own Stop button.
+
+- Added first-run setup, Windows administrator launch and verified HidHide application registration for hidden controllers.
+- Added the removable WZ Pro v1 preset. Existing copies keep their settings.
+- Consolidated virtual output on ViGEmBus. Retired profiles keep their tuning and require enabling output again.
+- The per-user installer now uses %LOCALAPPDATA%\Polygon.
+
+- Keep compatible profiles on one virtual controller in a separate engine process. Closing the window while output is active keeps the session in the tray. Stop output or exit from the tray to release it.
+
+- Confirm switching Windows startup between Polygon copies. Keep active profiles connected on reselection, delay hiding until first virtual submission and show peak input and output gaps.
+
 ## 0.1.0 · Windows x64 preview
 
 - Added version, project credits and links under Settings → About.
@@ -30,27 +49,28 @@
 
 ## 7C · Setup, quick profiles and updates
 
-- Added confirmed uninstall options and direct reinstall for USB/IP, ViGEmBus and HidHide. Simplified Updates with one primary button.
+- Added confirmed uninstall options and direct reinstall for ViGEmBus and HidHide. Simplified Updates with one primary button.
 
 - Check drivers before starting output and offer verified vendor setup for missing components.
 - Create DualSense, Xbox 360 or DS4 output profiles with the current USB rate.
 - Open releases, report a bug or request a feature on GitHub from Updates.
 
-## 7B · Saved actions, controller visibility and haptics
+## 7B · Saved actions, controller visibility
 
 - Added profile selection on Dashboard, rate verification, automatic routing and per-step status. Added a zero-deadzone DualSense preset.
 - Restored live stick previews during output. Added scoped HidHide cleanup on stop, profile changes, close and loss of the main process.
-- Added an experimental virtual four-channel playback interface and rear-channel DualSense renderer. Physical audio qualification remains open.
 
 ## Game output prototype
 
-- Added temporary virtual DualSense via local USB/IP with optional game rumble and adaptive triggers. Added Xbox 360 and DS4 compatibility through existing ViGEmBus, a HidHide Client shortcut, profile snapshots and session counters.
+- Added Xbox 360 and DS4 compatibility through existing ViGEmBus, a HidHide Client shortcut, profile snapshots and session counters.
 
 ## Phase 7A · single-PC DualSense test
 
 - Added separate Apply and Restore controls for the installed HIDUSBF filter on port 3. The helper confirms the interruption, saves the starting rate and checks the returning gamepad, audio function, open pipe and report rate. Comparison targets remain passive.
 
-## Unreleased · Phase 7 testing · 2026-12-24
+## 0.1.1 · Windows x64 preview
+
+- Keep compatible profiles on one virtual controller in a separate engine process. Closing the window while output is active keeps the session in the tray. Stop output or exit from the tray to release it. · Phase 7 testing · 2026-12-24
 
 - Added read-only DualSense backend qualification, automatic 1000 Hz observation in USB polling and the --check-dualsense probe. The probe checks both gamepad and audio functions before and after measurement.
 

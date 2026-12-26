@@ -45,28 +45,54 @@ fn version() -> u8 {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TargetMode {
     #[default]
-    DualSense,
     Xbox,
     DS4,
 }
 impl TargetMode {
     pub fn name(self) -> &'static str {
         match self {
-            Self::DualSense => "DualSense",
             Self::Xbox => "Xbox 360",
             Self::DS4 => "DualShock 4",
         }
     }
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "StoredActions")]
 pub struct Actions {
     pub enabled: bool,
     pub hz: u32,
     pub mode: TargetMode,
     pub hide: bool,
-    pub feedback: bool,
-    pub audio: bool,
+}
+// Accept previous libraries without silently starting a replacement target.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredActions {
+    enabled: bool,
+    hz: u32,
+    mode: Option<String>,
+    hide: bool,
+    #[serde(rename = "audio")]
+    _audio: bool,
+    #[serde(rename = "feedback")]
+    _feedback: bool,
+}
+impl TryFrom<StoredActions> for Actions {
+    type Error = &'static str;
+    fn try_from(a: StoredActions) -> Result<Self, Self::Error> {
+        let (mode, enabled) = match a.mode.as_deref() {
+            Some("Xbox") => (TargetMode::Xbox, a.enabled),
+            Some("DS4") => (TargetMode::DS4, a.enabled),
+            Some("DualSense") | None => (TargetMode::Xbox, false),
+            _ => return Err("Unknown output mode"),
+        };
+        Ok(Self {
+            enabled,
+            hz: a.hz,
+            mode,
+            hide: a.hide,
+        })
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -110,14 +136,8 @@ fn valid_name(s: &str) -> bool {
 impl Profile {
     pub fn compile(&self) -> Result<Pair, &'static str> {
         if !matches!(self.actions.hz, 0 | 250 | 500 | 1000)
-            || self.controller_type != Model::DualSense
-                && (self.actions.hz != 0
-                    || self.actions.hide
-                    || self.actions.audio
-                    || self.actions.feedback
-                    || (self.actions.enabled && self.actions.mode == TargetMode::DualSense))
-            || self.actions.mode != TargetMode::DualSense
-                && (self.actions.audio || self.actions.feedback)
+            || self.controller_type != Model::DualSense && self.actions.hz != 0
+            || self.controller_type == Model::DualSenseEdge && self.actions.hide
         {
             return Err("invalid profile output configuration");
         }

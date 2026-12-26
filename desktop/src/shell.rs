@@ -60,33 +60,49 @@ impl Polygon {
     fn menu(&self) -> TrayMenu {
         let mut profiles = TrayMenu::new();
         for (i, p) in self.saved.profiles.iter().enumerate() {
-            profiles = profiles.item(
-                TrayItem::new(i, p.profile_name.replace('&', "&&")).checked(self.lib.last == i),
-            );
+            if self
+                .selected
+                .as_ref()
+                .is_some_and(|c| c.model != p.controller_type)
+            {
+                continue;
+            }
+            let label = if self.selected.is_none() {
+                format!("{} · {}", p.controller_type.name(), p.profile_name)
+            } else {
+                p.profile_name.clone()
+            };
+            profiles = profiles
+                .item(TrayItem::new(i, label.replace('&', "&&")).checked(self.lib.last == i));
         }
         TrayMenu::new()
             .item(TrayItem::new("open", "Open Polygon"))
             .item(
                 TrayItem::new(
                     "status",
-                    if self.report.is_some() {
-                        "USB  ·  Last sample available"
-                    } else {
-                        "No current sample"
-                    },
+                    self.selected
+                        .as_ref()
+                        .map_or_else(|| "Select a controller".to_string(), controllers::label),
                 )
                 .disabled(true),
             )
             .separator()
             .submenu("Saved profiles", profiles)
             .separator()
-            .item(TrayItem::new("exit", "Exit"))
+            .item(TrayItem::new("exit", "Exit Polygon and stop all outputs"))
     }
     pub(super) fn switch_saved(&mut self, id: &str) -> bool {
         let Ok(i) = id.parse::<usize>() else {
             return false;
         };
-        if i >= self.saved.profiles.len() {
+        if self.selected.is_none() && !self.choices.is_empty()
+            || i >= self.saved.profiles.len()
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|c| c.model != self.saved.profiles[i].controller_type)
+            || self.selected.is_none() && !self.sessions.is_empty()
+        {
             return false;
         }
         if self.lib != self.saved
@@ -111,6 +127,15 @@ impl Polygon {
             return false;
         }
         self.queue_profile();
+        if self.profile().actions.enabled
+            && self
+                .route
+                .as_ref()
+                .is_some_and(|r| &r.profile != self.profile())
+            && !self.auto.pending
+        {
+            return false;
+        }
         self.event(Event::Profile);
         true
     }
@@ -155,7 +180,7 @@ impl Polygon {
                         self.confirm = true;
                         open = true;
                     }
-                    TrayEvent::Menu(id) => open |= !self.switch_saved(&id),
+                    TrayEvent::Menu(id) => open |= self.welcome || !self.switch_saved(&id),
                     _ => {}
                 }
             }

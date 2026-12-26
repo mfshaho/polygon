@@ -299,7 +299,7 @@ fn location(node: u32) -> Option<String> {
 }
 fn choice(entry: &Entry) -> Option<Choice> {
     let target = entry.target;
-    // Polygon's standalone virtual DualSense must never become a capture source.
+    // Accept only the physical DualSense gamepad interface.
     if target.pid == 0x0ce6 && target.mi != 3 {
         return None;
     }
@@ -372,6 +372,13 @@ pub fn identify() -> io::Result<Pad> {
     }
 }
 pub fn open_controller(c: &Choice) -> io::Result<Pad> {
+    open_checked(c, true)
+}
+/// The engine reserves stdout for the desktop protocol.
+pub(crate) fn open_output(c: &Choice) -> io::Result<Pad> {
+    open_checked(c, false)
+}
+fn open_checked(c: &Choice, verbose: bool) -> io::Result<Pad> {
     let entry = exact(c)?;
     let instance = c.instance.clone();
     let pad = open(&entry.iface, GENERIC_READ, FILE_FLAG_OVERLAPPED)?;
@@ -391,19 +398,25 @@ pub fn open_controller(c: &Choice) -> io::Result<Pad> {
     if (caps.UsagePage, caps.Usage, caps.InputReportByteLength) != (1, 5, 64) {
         return Err(Error::other("unexpected collection"));
     }
-    println!(
-        "{} USB {} | gamepad usage 1:5 | 64 B",
-        label(c.target),
-        c.model.name()
-    );
-    let evidence = evidence(&entry)
-        .inspect_err(|e| eprintln!("USB evidence unavailable: {e}"))
-        .ok();
+    let evidence = if verbose {
+        println!(
+            "{} USB {} | gamepad usage 1:5 | 64 B",
+            label(c.target),
+            c.model.name()
+        );
+        evidence(&entry)
+            .inspect_err(|e| eprintln!("USB evidence unavailable: {e}"))
+            .ok()
+    } else {
+        inspect(entry.usb, entry.target).ok()
+    };
     if id(entry.iface.node)? != instance {
         return Err(Error::other("stale collection"));
     }
     let key = stable_key(entry.usb, c.target.pid);
-    println!("Unique USB identity available: {}", key.is_some());
+    if verbose {
+        println!("Unique USB identity available: {}", key.is_some());
+    }
     Ok(Pad {
         choice: c.clone(),
         pad,
@@ -513,39 +526,6 @@ fn parse_vid_pid() {
     assert!(ids(r"HID\VID_054C&PID_0CE60").is_none())
 }
 
-#[cfg(test)]
-pub(crate) fn polygon_virtual(write: bool) -> io::Result<OwnedHandle> {
-    for entry in collections()? {
-        if entry.target
-            != (Target {
-                vid: 0x054c,
-                pid: 0x0ce6,
-                mi: 0,
-            })
-        {
-            continue;
-        }
-        let h = open(
-            &entry.iface,
-            GENERIC_READ | if write { GENERIC_WRITE } else { 0 },
-            FILE_FLAG_OVERLAPPED,
-        )?;
-        let mut name = [0u16; 128];
-        // SAFETY: valid HID handle and bounded wide output buffer.
-        if unsafe {
-            HidD_GetProductString(
-                h.as_raw_handle(),
-                name.as_mut_ptr().cast(),
-                size_of_val(&name) as u32,
-            )
-        } && String::from_utf16_lossy(&name).trim_end_matches('\0') == "Polygon DualSense"
-        {
-            return Ok(h);
-        }
-    }
-    Err(Error::other("Virtual collection absent"))
-}
-
 pub(crate) fn feedback_handle(pad: &Pad) -> io::Result<OwnedHandle> {
     if pad.choice.target != qualification::DUALSENSE || pad.confirm()?.port != 3 {
         return Err(Error::other("Feedback requires port 3 DualSense"));
@@ -556,37 +536,4 @@ pub(crate) fn feedback_handle(pad: &Pad) -> io::Result<OwnedHandle> {
         return Err(Error::other("Feedback target changed"));
     }
     Ok(h)
-}
-
-/// Locate only the composite test target, never the physical MI_03 source.
-pub fn virtual_audio_choice() -> io::Result<Choice> {
-    let target = Target {
-        vid: 0x054c,
-        pid: 0x0ce6,
-        mi: 2,
-    };
-    let mut entries = collections()?.into_iter().filter(|e| e.target == target);
-    let e = entries.next().ok_or(Error::other("Virtual HID missing"))?;
-    if entries.next().is_some() {
-        return Err(Error::other("Multiple virtual targets"));
-    }
-    let file = open(&e.iface, 0, 0)?;
-    let mut name = [0u16; 128];
-    // SAFETY: collection is open, sized buffer valid until the synchronous call returns.
-    if !unsafe {
-        HidD_GetProductString(
-            file.as_raw_handle(),
-            name.as_mut_ptr().cast(),
-            size_of_val(&name) as u32,
-        )
-    } || String::from_utf16_lossy(&name).trim_end_matches('\0') != "Polygon DualSense"
-    {
-        return Err(Error::other("Virtual product mismatch"));
-    }
-    Ok(Choice {
-        target,
-        model: Model::DualSense,
-        instance: id(e.iface.node)?,
-        location: location(e.usb),
-    })
 }

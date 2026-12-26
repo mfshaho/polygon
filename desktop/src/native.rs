@@ -1,4 +1,3 @@
-pub mod audio;
 use std::{io, os::windows::ffi::OsStrExt, path::Path, ptr::null_mut};
 use windows_sys::{
     Win32::{
@@ -14,6 +13,7 @@ const NAME: *const u16 = w!("Polygon");
 #[derive(Default, PartialEq, Debug, Clone, Copy)]
 pub enum Startup {
     Off,
+    Other,
     On,
     #[default]
     Unavailable,
@@ -32,10 +32,25 @@ fn classify(expected: &[u16], actual: Option<&[u16]>) -> Startup {
     match actual {
         None => Startup::Off,
         Some(x) if x == expected => Startup::On,
+        Some([34, path @ .., 34, 0])
+            if String::from_utf16(path).is_ok_and(|v| {
+                let p = Path::new(&v);
+                !v.contains('"')
+                    && !v.chars().any(char::is_control)
+                    && p.is_absolute()
+                    && p.file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("polygon.exe"))
+            }) =>
+        {
+            Startup::Other
+        }
         _ => Startup::Unavailable,
     }
 }
 fn read(expected: &[u16]) -> Startup {
+    snapshot(expected).0
+}
+fn snapshot(expected: &[u16]) -> (Startup, [u16; 260]) {
     let mut buf = [0u16; 260];
     let mut len = size_of_val(&buf) as u32;
     // SAFETY: predefined per-user hive, static terminated names and writable buffer sized in bytes.
@@ -50,13 +65,14 @@ fn read(expected: &[u16]) -> Startup {
             &mut len,
         )
     };
-    match result {
+    let state = match result {
         ERROR_FILE_NOT_FOUND => classify(expected, None),
         ERROR_SUCCESS if len.is_multiple_of(2) && len <= 520 => {
             classify(expected, Some(&buf[..len as usize / 2]))
         }
         _ => Startup::Unavailable,
-    }
+    };
+    (state, buf)
 }
 pub fn startup() -> Startup {
     std::env::current_exe()
@@ -66,6 +82,37 @@ pub fn startup() -> Startup {
 }
 pub fn set_startup(enable: bool) -> io::Result<()> {
     let cmd = command(&std::env::current_exe()?)?;
+    let old = snapshot(&cmd);
+    if enable && old.0 == Startup::Other {
+        let prompt: Vec<_> = format!(
+            "Replace the Windows startup entry?\n{}\n\nUse this copy instead?\n{}",
+            String::from_utf16_lossy(&old.1).trim_end_matches('\0'),
+            String::from_utf16_lossy(&cmd[..cmd.len() - 1])
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        // SAFETY: Both terminated strings remain live until the synchronous dialog returns.
+        if unsafe {
+            MessageBoxW(
+                null_mut(),
+                prompt.as_ptr(),
+                w!("Polygon startup"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            )
+        } != IDYES
+        {
+            return Err(io::Error::other("Switch cancelled"));
+        }
+        if snapshot(&cmd) != old {
+            return Err(io::Error::other("Startup changed. Retry."));
+        }
+        write(&cmd, true)?;
+        if read(&cmd) != Startup::On {
+            return Err(io::Error::other("Could not verify startup"));
+        }
+        return Ok(());
+    }
     change(enable, || read(&cmd), |enable| write(&cmd, enable))
 }
 fn change(
@@ -75,7 +122,7 @@ fn change(
 ) -> io::Result<()> {
     let desired = if enable { Startup::On } else { Startup::Off };
     match check() {
-        Startup::Unavailable => {
+        Startup::Unavailable | Startup::Other => {
             return Err(io::Error::other(
                 "Entry unavailable or belongs to another copy",
             ));
@@ -180,6 +227,9 @@ mod tests {
             String::from_utf16(&c).unwrap(),
             "\"C:\\My apps\\日本\\Polygon.exe\"\0"
         );
+        let old = command(Path::new(r"C:\Old\polygon.exe")).unwrap();
+        assert_eq!(classify(&c, Some(&old)), Startup::Other);
+        assert!(change(false, || Startup::Other, |_| panic!()).is_err());
         assert_eq!(classify(&c, None), Startup::Off);
         assert_eq!(classify(&c, Some(&c)), Startup::On);
         assert_eq!(classify(&c, Some(&[0])), Startup::Unavailable);
@@ -386,4 +436,40 @@ pub(super) fn xinput_sticks() -> [Option<[i16; 4]>; 4] {
         let p = state.Gamepad;
         Some([p.sThumbLX, p.sThumbLY, p.sThumbRX, p.sThumbRY])
     })
+}
+
+pub fn administrator_start() -> io::Result<bool> {
+    // SAFETY: process membership query takes no arguments.
+    if unsafe { IsUserAnAdmin() } != 0 {
+        return Ok(true);
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--desktop")) {
+        return Err(io::Error::other("Administrator approval required"));
+    }
+    let exe = std::env::current_exe()?;
+    let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: fixed verb and argument, absolute NUL-terminated current executable.
+    // No profile data or caller-supplied arguments cross the elevation boundary.
+    let code = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("runas"),
+            path.as_ptr(),
+            w!("--desktop"),
+            w!("C:\\Windows\\System32"),
+            SW_SHOWNORMAL,
+        )
+    };
+    if code as isize <= 32 {
+        // SAFETY: static terminated strings, no owner window during startup.
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                w!("Administrator access was cancelled or unavailable. Polygon has not started."),
+                w!("Polygon"),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+    Ok(false)
 }

@@ -34,6 +34,7 @@ pub enum Work {
     Ring([Center; 2]),
 }
 pub struct Report {
+    pub connected: Vec<device::Choice>,
     pub topology: Status,
     pub choice: device::Choice,
     pub stats: Stats,
@@ -108,6 +109,23 @@ pub fn run(
     work: Work,
     fps: u32,
     stop: &AtomicBool,
+    plot: impl FnMut(Plot),
+) -> io::Result<Outcome> {
+    run_checked(choice, work, fps, stop, plot).map_err(|e| match e.raw_os_error() {
+        Some(5) => Error::other(
+            "Windows denied USB inspection (5). Check device permissions and reconnect.",
+        ),
+        Some(code) => Error::other(format!(
+            "USB check failed ({code}). Reconnect your controller and retry."
+        )),
+        None => e,
+    })
+}
+fn run_checked(
+    choice: Option<&device::Choice>,
+    work: Work,
+    fps: u32,
+    stop: &AtomicBool,
     mut plot: impl FnMut(Plot),
 ) -> io::Result<Outcome> {
     if let Work::Activate((model, actions, resume)) = work {
@@ -122,7 +140,7 @@ pub fn run(
                             .any(|c| c.model == model && polygon_probe::output::supported_source(c))
                     })
                 {
-                    return super::automation::measure(model, actions.hz, stop);
+                    return super::automation::measure(choice, model, actions.hz, stop);
                 }
                 for _ in 0..10 {
                     if stop.load(Ordering::Acquire) {
@@ -135,16 +153,22 @@ pub fn run(
                 "Startup timed out. Check the controller and Setup, then reapply your profile.",
             ));
         }
-        return super::automation::measure(model, actions.hz, stop);
+        return super::automation::measure(choice, model, actions.hz, stop);
     }
+    let physical = || -> io::Result<Vec<device::Choice>> {
+        Ok(device::controllers()?
+            .into_iter()
+            .filter(polygon_probe::output::supported_source)
+            .collect())
+    };
     let pad = if work == Work::Scan {
-        return Ok(Outcome::Choices(device::controllers()?));
+        return Ok(Outcome::Choices(physical()?));
     } else if let Some(c) = choice {
-        device::open_controller(c)?
+        super::access::open(c)?
     } else if matches!(work, Work::Measure(_)) {
-        let choices = device::controllers()?;
+        let choices = physical()?;
         if let [one] = choices.as_slice() {
-            device::open_controller(one)?
+            super::access::open(one)?
         } else {
             return Ok(Outcome::Choices(choices));
         }
@@ -261,6 +285,7 @@ pub fn run(
                 .map(|w| ((w[1].tick - w[0].tick) as f64 * 1000. / freq as f64) as f32)
                 .collect();
             Ok(Outcome::Report(Box::new(Report {
+                connected: physical().unwrap_or_default(),
                 topology,
                 choice: pad.choice,
                 stats,

@@ -73,7 +73,7 @@ function Invoke-PolygonPackage {
 
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
-    $folder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Polygon'
+    $folder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Polygon'
     $menu = [Environment]::GetFolderPath('Programs')
     Invoke-PolygonPackage -Source $PSScriptRoot -Folder $folder -Menu $menu -Remove:$Uninstall -RemoveStartup {
         param($target)

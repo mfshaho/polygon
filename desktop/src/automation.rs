@@ -1,5 +1,5 @@
 use super::*;
-use polygon_probe::{device, profile::Actions};
+use polygon_probe::device;
 use std::{
     io::{self, Error},
     sync::atomic::AtomicBool,
@@ -12,22 +12,36 @@ pub(super) struct Activation {
     verified: bool,
     pub(super) failed: Option<String>,
 }
-fn agrees(r: &Report, hz: u32) -> bool {
+pub(super) fn agrees(r: &Report, hz: u32) -> bool {
     hz == 0
         || r.pipe.is_some_and(|p| {
             p.speed.period(p.pipe) == Some(1_000_000 / hz)
                 && (r.stats.rate() / hz as f64 - 1.).abs() <= 0.02
         })
 }
-pub(super) fn measure(model: Model, rate: u32, stop: &AtomicBool) -> io::Result<Outcome> {
+pub(super) fn measure(
+    selected: Option<&Choice>,
+    model: Model,
+    rate: u32,
+    stop: &AtomicBool,
+) -> io::Result<Outcome> {
     if model != Model::DualSense && rate != 0 {
         return Err(Error::other("Rate changes require a DualSense"));
     }
     let available: Vec<_> = device::controllers()?
         .into_iter()
-        .filter(|c| c.model == model && polygon_probe::output::supported_source(c))
+        .filter(|c| {
+            selected.is_none_or(|s| s == c)
+                && c.model == model
+                && polygon_probe::output::supported_source(c)
+        })
         .collect();
     let [c] = available.as_slice() else {
+        if selected.is_some() {
+            return Err(Error::other(
+                "Selected controller changed. Scan USB and select it again.",
+            ));
+        }
         return Err(Error::other(format!(
             "Connect exactly one wired {}",
             model.name()
@@ -67,6 +81,14 @@ impl Polygon {
     pub(super) fn resume_saved(&mut self) {
         if self.lib.restore
             && self.lib.resume_output
+            && self.error.is_empty()
+            && !self.saved.by_port.is_empty()
+        {
+            self.startup_restore.pending = true;
+            return;
+        }
+        if self.lib.restore
+            && self.lib.resume_output
             && self.profile().actions.enabled
             && self.error.is_empty()
         {
@@ -76,43 +98,57 @@ impl Polygon {
         }
     }
     pub(super) fn offer_preset(&mut self) {
-        let name = "Dualsense NoDeadzone 1000";
-        if !self.lib.preset_removed
-            && self.lib.profiles.len() < 64
-            && !self
-                .lib
-                .profiles
-                .iter()
-                .any(|p| p.profile_name.trim().eq_ignore_ascii_case(name))
-        {
-            let p = Profile {
-                profile_name: name.into(),
-                actions: Actions {
-                    enabled: true,
-                    hz: 1000,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            self.lib.profiles.push(p.clone());
-            self.saved.profiles.push(p);
+        let mut next = self.lib.clone();
+        if let Err(e) = next.seed_models() {
+            self.error = format!("Preset setup failed. {e}");
+            return;
         }
+        self.saved
+            .profiles
+            .extend_from_slice(&next.profiles[self.lib.profiles.len()..]);
+        self.lib = next;
     }
     pub(super) fn queue_profile(&mut self) {
-        if let Some(r) = &self.route {
-            r.status.cancel();
-        }
         if let Some(j) = &self.job {
             j.cancel();
         }
         self.requested = None;
         self.auto = Activation::default();
-        self.feedback = false;
-        self.manual_hide = false;
-        self.manual_audio = false;
         let p = self.profile().clone();
+        self.manual_hide = p.actions.hide;
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|c| c.model != p.controller_type)
+            || self.selected.is_none() && !self.sessions.is_empty()
+        {
+            self.notice = "Select a matching connected controller first.".into();
+            return;
+        }
+        if p.actions.enabled
+            && p.actions.hz != 0
+            && (!self.sessions.is_empty() || self.startup_restore.measuring())
+            && !self
+                .report
+                .as_ref()
+                .is_some_and(|r| agrees(r, p.actions.hz))
+        {
+            self.notice = "Stop other outputs before changing USB rates, or use Keep rate.".into();
+            return;
+        }
+        let mut changed_port = false;
+        if let Some(key) = self.selected.as_ref().and_then(pages::goal_key)
+            && self.saved.profiles.get(self.lib.last) == Some(&p)
+        {
+            changed_port = self.saved.by_port.get(&key) != Some(&p.profile_name)
+                || self.saved.output_by_port.contains_key(&key);
+            self.saved.output_by_port.remove(&key);
+            self.lib.output_by_port.remove(&key);
+            self.lib.remember(key.clone(), self.lib.last);
+            self.saved.remember(key, self.lib.last);
+        }
         if self.saved.restore
-            && self.saved.last != self.lib.last
+            && (changed_port || self.saved.last != self.lib.last)
             && self.saved.profiles.get(self.lib.last) == Some(&p)
             && let Some(dir) = &self.dir
         {
@@ -129,6 +165,11 @@ impl Polygon {
             self.saved.last = self.lib.last;
         }
         if !p.actions.enabled {
+            if self.saved.profiles.get(self.lib.last) == Some(&p)
+                && let Some(r) = &self.route
+            {
+                r.status.cancel();
+            }
             self.notice = "Profile selected. Automatic output is off.".into();
             return;
         }
@@ -138,6 +179,49 @@ impl Polygon {
             return;
         }
         if p.compile().is_err() {
+            return;
+        }
+        if p.actions.hide
+            && self
+                .route
+                .as_ref()
+                .is_some_and(|r| !r.profile.actions.hide && engine::compatible(&r.profile, &p))
+            && !self.preflight(p.actions.mode, true)
+        {
+            self.notice = "HidHide unavailable. Current output stays connected.".into();
+            return;
+        }
+        if let Some(r) = self
+            .route
+            .as_mut()
+            .filter(|r| !r.status.stop.load(Ordering::Acquire))
+        {
+            if !engine::compatible(&r.profile, &p)
+                || p.actions.hz != 0
+                    && !self
+                        .report
+                        .as_ref()
+                        .is_some_and(|report| agrees(report, p.actions.hz))
+                || self.removed.load(Ordering::Acquire)
+            {
+                self.notice = format!(
+                    "{} is still active. Stop output before changing device, mode or USB rate.",
+                    r.profile.profile_name
+                );
+                return;
+            }
+            if let Err(e) = r.updates.submit(&p) {
+                self.notice = e.to_string();
+                return;
+            }
+            r.profile = p.clone();
+            self.auto = Activation {
+                profile: Some(p),
+                verified: true,
+                ..Default::default()
+            };
+            self.error.clear();
+            self.notice.clear();
             return;
         }
         self.error.clear();
@@ -156,16 +240,20 @@ impl Polygon {
             self.auto = Activation::default();
             return;
         }
-        let a = self.profile().actions;
+        let mut a = self.profile().actions;
+        if !self.sessions.is_empty() || self.startup_restore.measuring() {
+            a.hz = 0;
+        }
         if !self.auto.resume && !self.preflight(a.mode, a.hide) {
             self.auto = Activation::default();
             app.waker().wake();
             return;
         }
-        self.clear_target();
-        self.choices.clear();
+        self.report = None;
+        self.raw = None;
+        self.trail.clear();
         self.job = Some(Job::start(
-            None,
+            self.selected.clone(),
             Work::Activate((self.profile().controller_type, a, self.auto.resume)),
             self.lib.fps,
             app.waker(),
@@ -187,13 +275,22 @@ impl Polygon {
         let Some(c) = self.selected.clone() else {
             return;
         };
+        if !self.sessions.is_empty()
+            && p.actions.hz != 0
+            && !self
+                .report
+                .as_ref()
+                .is_some_and(|r| agrees(r, p.actions.hz))
+        {
+            self.auto.failed = Some("Rate changed. Stop other outputs or choose Keep rate.".into());
+            return;
+        }
         if !self.preflight(p.actions.mode, p.actions.hide) {
             return;
         }
         self.auto.verified = true;
         self.mode = p.actions.mode;
-        self.feedback = p.actions.feedback;
-        match routing::Route::start(c, p, self.mode, self.feedback, wake) {
+        match routing::Route::start(c, p, self.mode, wake) {
             Ok(r) => self.route = Some(r),
             Err(e) => self.auto.failed = Some(e.to_string()),
         }
@@ -204,24 +301,20 @@ impl Polygon {
         let mut a = self.profile().actions;
         ui.switch(&mut a.enabled, "Start game output when selected");
         if a.enabled && !native {
-            if a.mode == Mode::DualSense {
-                a.mode = Mode::Xbox;
-            }
             ui.select(
                 &mut a.mode,
                 &[(Mode::Xbox, "Xbox 360"), (Mode::DS4, "DualShock 4")],
             )
             .w_fill();
             small(ui, "ViGEmBus · sticks, triggers and buttons");
+            if self.profile().controller_type == Model::DualShock4 {
+                ui.switch(&mut a.hide, "Hide physical controller during output");
+            }
         } else if a.enabled {
             ui.row().items_center().gap(8).children(|ui| {
                 ui.select(
                     &mut a.mode,
-                    &[
-                        (Mode::DualSense, "DualSense"),
-                        (Mode::Xbox, "Xbox 360"),
-                        (Mode::DS4, "DualShock 4"),
-                    ],
+                    &[(Mode::Xbox, "Xbox 360"), (Mode::DS4, "DualShock 4")],
                 )
                 .w(139);
                 ui.select(
@@ -235,23 +328,10 @@ impl Polygon {
                 )
                 .w(119);
             });
-            if a.mode == Mode::DualSense {
-                ui.switch(&mut a.feedback, "Game rumble and trigger effects");
-                ui.switch(&mut a.audio, "Audio haptics");
-            } else {
-                a.audio = false;
-                a.feedback = false;
-            }
             ui.switch(&mut a.hide, "Hide physical controller during output");
             small(ui, "A rate change requires UAC and a USB reconnect.");
         }
         if a != self.profile().actions {
-            if self.route.is_some()
-                && (!a.enabled || !a.hide && self.profile().actions.hide)
-                && let Some(r) = &self.route
-            {
-                r.status.cancel()
-            }
             self.profile_mut().actions = a;
         }
         divider(ui);
@@ -293,7 +373,13 @@ impl Polygon {
                     ui.text(format!("{} {label}", if done { "✓" } else { "·" }))
                         .text_color(if done { GREEN } else { DIM });
                 };
-                step(true, "Sticks");
+                step(
+                    !self
+                        .route
+                        .as_ref()
+                        .is_some_and(|r| r.updates.applying.load(Ordering::Acquire)),
+                    "Sticks",
+                );
                 step(
                     self.auto.verified,
                     &if a.hz == 0 {
@@ -303,25 +389,8 @@ impl Polygon {
                     },
                 );
                 step(sent, a.mode.name());
-                if a.feedback {
-                    step(
-                        sent && self
-                            .route
-                            .as_ref()
-                            .is_some_and(|r| r.status.feedback_enabled()),
-                        "Feedback",
-                    );
-                }
                 if a.hide {
                     step(hidden, "Hidden");
-                }
-                if a.audio {
-                    step(
-                        self.route
-                            .as_ref()
-                            .is_some_and(|r| r.status.audio_ready.load(Ordering::Acquire)),
-                        "Audio",
-                    );
                 }
             });
             if let Some(e) = &self.auto.failed {
@@ -331,17 +400,7 @@ impl Polygon {
             } else if self.auto.pending {
                 small(ui, "Checking the controller and measured rate…");
             } else if a.hide && !hidden {
-                small(ui, "Checking HidHide before starting game output…");
-            } else if a.audio
-                && self
-                    .route
-                    .as_ref()
-                    .is_some_and(|r| !r.status.audio_ready.load(Ordering::Acquire))
-            {
-                small(
-                    ui,
-                    "Waiting for four-channel DualSense playback. Input stays active.",
-                );
+                small(ui, "Waiting for virtual input and HidHide…");
             }
         });
         if dismiss && !self.auto.pending {
